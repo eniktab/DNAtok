@@ -53,7 +53,7 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 
 ```bash
 # Clone your fork
-git clone https://github.com/yourusername/DNATok.git
+git clone https://github.com/eniktab/DNAtok.git
 cd DNATok
 
 # Create virtual environment
@@ -213,8 +213,8 @@ When updating documentation:
 
 ## Questions?
 
-- **Issues**: [GitHub Issues](https://github.com/yourusername/DNATok/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/yourusername/DNATok/discussions)
-- **Email**: your.email@institution.edu
+- **Issues**: [GitHub Issues](https://github.com/eniktab/DNAtok/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/eniktab/DNAtok/discussions)
+- **Email**: eli.niktab@anu.edu.au
 
 Thank you for contributing to DNATok! 🧬

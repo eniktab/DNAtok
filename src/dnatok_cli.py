@@ -1,24 +1,13 @@
 """DNAtok command-line interface.
 
-Single entry-point with sub-commands; designed so a user with the
-Docker image can run any of the following without writing Python:
-
-    dnatok info     --model zhihan1996/DNABERT-2-117M
-    dnatok encode   --model zhihan1996/DNABERT-2-117M --seq ACGTACGT
-    dnatok demo     --model zhihan1996/DNABERT-2-117M
-    dnatok bench    --model zhihan1996/DNABERT-2-117M --window 4096 --n 1000
-    dnatok validate --model zhihan1996/DNABERT-2-117M --n 500
+Single entry-point with sub-commands:
+    dnatok info        --model zhihan1996/DNABERT-2-117M
+    dnatok encode      --model zhihan1996/DNABERT-2-117M --seq ACGTACGT
+    dnatok certify     --model zhihan1996/DNABERT-2-117M --out cert.json
+    dnatok validate    --model zhihan1996/DNABERT-2-117M --n 1000
+    dnatok bench       --model zhihan1996/DNABERT-2-117M --window 1024 --n 1000
+    dnatok demo        --model zhihan1996/DNABERT-2-117M
     dnatok list-models
-
-Each sub-command exits 0 on success, non-zero on failure, and prints
-human-readable output plus a `--json` flag for machine-readable.
-
-The CLI auto-handles:
-  - `dnatok_compat` import (must precede transformers)
-  - device selection (cuda if available, else cpu)
-  - HF cache location (uses HF_HOME if set, else ~/.cache/huggingface)
-  - tokenizer family auto-discovery (no need to tell us which path)
-  - bit-identity self-check before reporting any speedup number
 """
 from __future__ import annotations
 
@@ -31,10 +20,6 @@ import time
 from pathlib import Path
 from typing import Optional
 
-# ---------------------------------------------------------------------------
-# Path bootstrapping — works whether installed via `pip install -e .` or
-# called directly from the source tree.
-# ---------------------------------------------------------------------------
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parent
 for _p in (_HERE, _ROOT, _ROOT / "bio_examples", _ROOT / "benchmarks"):
@@ -42,97 +27,144 @@ for _p in (_HERE, _ROOT, _ROOT / "bio_examples", _ROOT / "benchmarks"):
     if sp not in sys.path:
         sys.path.insert(0, sp)
 
-# dnatok_compat MUST be imported before transformers (handles HF cache
-# tokenizer.json lookup + Triton libcuda env + class registrations).
-import dnatok_compat  # noqa: F401, E402
-
-
-# ---------------------------------------------------------------------------
-# Model registry — the set of HF model ids we've tested end-to-end and
-# can confirm work with DNAtok. The CLI accepts ANY model id; this is
-# just for `dnatok list-models` and discoverability.
-# ---------------------------------------------------------------------------
+# All 19 validated open-weight configurations across 16 genomic model families (2023-2026)
 MODEL_REGISTRY = {
-    # family            (hf-id, fast-path, tested-on, notes)
-    "DNABERT-2": (
-        "zhihan1996/DNABERT-2-117M", "gpu_bpe", "H200/A100/GB10",
-        "GPU BPE kernel + cached safe-margin layer",
+    "DNABERT-2 (117M)": (
+        "zhihan1996/DNABERT-2-117M", "CUDA_BPE", "GB10/H200/A100",
+        "BPE (4,096 vocab, 4,087 merges)",
     ),
-    "GENA-LM": (
-        "AIRI-Institute/gena-lm-bert-base-t2t", "gpu_bpe", "H200/A100/GB10",
-        "GPU BPE kernel + cached safe-margin layer",
+    "DNABERT-S (117M)": (
+        "zhihan1996/DNABERT-S", "CUDA_BPE", "GB10",
+        "Species-aware metagenomic BPE (4,096 vocab)",
     ),
-    "METAGENE-1": (
-        "metagene-ai/METAGENE-1", "gpu_bpe", "H200/A100/GB10",
-        "GPU BPE kernel (SentencePiece-flavoured)",
+    "GROVER (86M)": (
+        "PoetschLab/GROVER", "CUDA_BPE", "GB10",
+        "Frequency-balanced human DNA BPE (609 vocab, 604 merges)",
     ),
-    "NTv3-8M": (
-        "InstaDeepAI/NTv3_8M_pre", "ascii_lut", "H200/A100/GB10",
-        "ASCII byte lookup table (4-base alphabet)",
+    "GENA-LM-T2T (111M)": (
+        "AIRI-Institute/gena-lm-bert-base-t2t", "CUDA_BPE", "GB10/H200/A100",
+        "Long-context BPE (32,000 vocab, N{10,}->- normalizer)",
     ),
-    "NTv2-50M": (
-        "InstaDeepAI/nucleotide-transformer-v2-50m-multi-species",
-        "kmer_lut", "H200/A100/GB10",
-        "6-mer lookup table with variable-length dispatch",
+    "GenomeOcean (100M)": (
+        "DOEJGI/GenomeOcean-100M", "CUDA_BPE", "GB10",
+        "Metagenomic causal Mistral BPE (4,096 vocab)",
     ),
-    "HyenaDNA-tiny": (
-        "LongSafari/hyenadna-tiny-1k-seqlen-hf", "ascii_lut",
-        "H200/A100/GB10", "Char-level ASCII LUT",
+    "Mistral-DNA (138M)": (
+        "RaphaelMourad/Mistral-DNA-v1-138M-hg38", "CUDA_BPE", "GB10",
+        "Human GRCh38 causal BPE (4,096 vocab)",
     ),
-    "Evo2-1B": (
-        "arcinstitute/evo2_1b_base", "ascii_lut", "H200/A100/GB10",
-        "Byte-level (requires the evo2 package; see Dockerfile)",
+    "Omni-DNA (116M)": (
+        "zehui127/Omni-DNA-116M", "CUDA_BPE", "GB10",
+        "Cross-modal multi-task OLMo DNA BPE (4,096 vocab)",
+    ),
+    "METAGENE-1 (7B)": (
+        "metagene-ai/METAGENE-1", "CUDA_BPE", "GB10/H200/A100",
+        "SentencePiece Metaspace BPE (1,024 vocab)",
+    ),
+    "NTv2 (50M)": (
+        "InstaDeepAI/nucleotide-transformer-v2-50m-multi-species", "KMER_LUT", "GB10/H200/A100",
+        "Frame-shifting non-overlapping 6-mer (4,107 vocab)",
+    ),
+    "NTv2 (500M)": (
+        "InstaDeepAI/nucleotide-transformer-v2-500m-multi-species", "KMER_LUT", "GB10",
+        "Frame-shifting non-overlapping 6-mer (4,107 vocab)",
+    ),
+    "SegmentNT (559M)": (
+        "InstaDeepAI/segment_nt", "KMER_LUT", "GB10",
+        "Single-nucleotide annotation U-Net with frame-shifting 6-mer tokenizer",
+    ),
+    "GENERator-v2 (1.2B)": (
+        "GenerTeam/GENERator-v2-eukaryote-1.2b-base", "KMER_LUT", "GB10",
+        "Fixed-frame codon-aligned 6-mer (4,128 vocab)",
+    ),
+    "Carbon (500M)": (
+        "HuggingFaceBio/Carbon-500M", "KMER_LUT", "GB10",
+        "Fixed-frame 6-mer with <dna>...</dna> boundary tokens (155,776 vocab)",
+    ),
+    "NTv3 (8M/100M/650M)": (
+        "InstaDeepAI/NTv3_650M_post_131kb", "ASCII_LUT", "GB10/H200/A100",
+        "Single-nucleotide GPU byte LUT (11 vocab, up to 131 kbp)",
+    ),
+    "HyenaDNA (1k-1M)": (
+        "LongSafari/hyenadna-large-1m-seqlen-hf", "ASCII_LUT", "GB10/H200/A100",
+        "Single-nucleotide left-padded GPU byte LUT (12 vocab, up to 1 Mbp)",
+    ),
+    "Caduceus-PS (131k)": (
+        "kuleshov-group/caduceus-ps_seqlen-131k_d_model-256_n_layer-16", "ASCII_LUT", "GB10",
+        "RC-equivariant bidirectional Mamba single-nucleotide GPU LUT (12 vocab)",
+    ),
+    "PlantCaduceus (L20)": (
+        "kuleshov-group/PlantCaduceus_l20", "ASCII_LUT", "GB10",
+        "Cross-species plant single-nucleotide GPU LUT (7 vocab)",
+    ),
+    "gLM2 (650M)": (
+        "tattabio/gLM2_650M", "ASCII_LUT", "GB10",
+        "Mixed-modality genomic/proteomic GPU byte LUT (37 vocab)",
+    ),
+    "Evo 2 (1B/7B)": (
+        "arcinstitute/evo2_1b_base", "ASCII_LUT", "GB10/H200",
+        "StripedHyena-2 512-symbol byte-level GPU LUT",
     ),
 }
 
 
-# ---------------------------------------------------------------------------
-# Common helpers
-# ---------------------------------------------------------------------------
 def _load_tokenizer(model_id: str):
-    """Load any HF tokeniser. Evo2 needs the byte-level adapter."""
+    import dnatok_compat
+    dnatok_compat._ensure_writable_hf_modules_cache()
+    dnatok_compat.apply_compat_patches(include_importlib=True)
+    local_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
+    resolved_target = model_id
+    try:
+        from benchmarks.model_registry import MODEL_SPECS, resolve_model_path
+        for sp in MODEL_SPECS:
+            if sp.repo_id == model_id or sp.name == model_id:
+                rp = resolve_model_path(sp)
+                if rp is not None:
+                    resolved_target = str(rp)
+                    local_only = True
+                break
+    except Exception:
+        pass
+    try:
+        from benchmarks.tokenizer_adapters import load_hf_tokenizer
+        return load_hf_tokenizer(resolved_target, local_only=local_only)
+    except Exception:
+        pass
     if "evo2" in model_id.lower():
-        try:
-            from benchmarks.tokenizer_adapters import load_hf_tokenizer
-            return load_hf_tokenizer(model_id)
-        except ImportError:
-            from transformers import AutoTokenizer
-            return AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+        from dnatok_compat import Evo2ByteTokenizer
+        return Evo2ByteTokenizer()
+    extra_kw = {"auto_dna_tags": True} if "carbon" in model_id.lower() else {}
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    return AutoTokenizer.from_pretrained(resolved_target, trust_remote_code=True, local_files_only=local_only, **extra_kw)
 
 
-def _build_dnatok(model_id: str, device: str):
-    """Build a DNAtok wrapper around the given HF tokeniser."""
-    import torch
+def _build_dnatok(model_id: str):
     from dna_tokenizer import DNATok
-
     hf = _load_tokenizer(model_id)
-
-    class _Emb:
-        def __init__(self, t):
-            self.tokenizer = t
-            v = int(getattr(t, "vocab_size", 0)) or len(t.get_vocab())
-            self.embed_table = torch.nn.Embedding(v + 4, 16).to(device)
-        def embed_tokens(self, ids):
-            return self.embed_table(ids)
-
-    dn = DNATok(_Emb(hf), normalize_case=False, handle_invalid_chars=False)
-    dn.discover()
+    dn = DNATok.from_tokenizer(hf, normalize_case=False, handle_invalid_chars=False)
+    try:
+        p_ids = list(hf("ACGT", add_special_tokens=False)["input_ids"])
+        n_ids = list(hf("ACGN", add_special_tokens=False)["input_ids"])
+        r_ids = list(hf("ACGR", add_special_tokens=False)["input_ids"])
+        if dn.use_ids_path and r_ids == n_ids and r_ids != p_ids:
+            dn.handle_invalid_chars = True
+            dn.invalid_char_policy = "replace_with_n"
+            dn._refresh_effective_ascii_lut()
+    except Exception:
+        pass
     return hf, dn
 
 
 def _detect_path(dn) -> str:
-    """Return a short label for which fast path was selected."""
     if getattr(dn, "kmer_k", None) is not None:
-        return f"kmer-{dn.kmer_k}"
-    if getattr(dn, "ascii_lut", None) is not None:
-        return "ascii-lut"
+        return f"KMER_LUT(k={dn.kmer_k})"
+    if getattr(dn, "ascii_lut", None) is not None and getattr(dn, "use_ids_path", False):
+        return "ASCII_LUT"
     if getattr(dn, "bpe_backend", None) is not None:
-        return "gpu-bpe-kernel"
+        return "CUDA_BPE"
     if getattr(dn, "lmm_bpe", None) is not None:
-        return "cached-lmm"
-    return "hf-fallback"
+        return "CachedLMMBPE(opt-in)"
+    return "upstream-reference"
 
 
 def _default_device() -> str:
@@ -143,33 +175,30 @@ def _default_device() -> str:
         return "cpu"
 
 
-def _emit(payload, as_json: bool):
+def _emit(payload, as_json: bool) -> None:
     if as_json:
         json.dump(payload, sys.stdout, indent=2)
         print()
+    elif isinstance(payload, dict):
+        width = max(len(k) for k in payload) if payload else 0
+        for k, v in payload.items():
+            print(f"  {k:<{width}}  {v}")
     else:
-        if isinstance(payload, dict):
-            width = max(len(k) for k in payload) if payload else 0
-            for k, v in payload.items():
-                print(f"  {k:<{width}}  {v}")
-        else:
-            print(payload)
+        print(payload)
 
 
-# ---------------------------------------------------------------------------
-# Sub-commands
-# ---------------------------------------------------------------------------
 def cmd_info(args) -> int:
     device = args.device or _default_device()
-    hf, dn = _build_dnatok(args.model, device)
+    hf, dn = _build_dnatok(args.model)
     info = {
         "model": args.model,
         "tokenizer_class": type(hf).__name__,
-        "vocab_size": int(getattr(hf, "vocab_size", 0)) or len(hf.get_vocab()),
+        "vocab_size": int(getattr(hf, "vocab_size", 0)) or (len(hf.get_vocab()) if hasattr(hf, "get_vocab") else 0),
         "selected_path": _detect_path(dn),
         "device": device,
         "kmer_k": dn.kmer_k,
-        "has_ascii_lut": dn.ascii_lut is not None,
+        "kmer_phase_shifting": bool(getattr(dn, "kmer_is_phase_shifting", False)) if dn.kmer_k else None,
+        "has_ascii_lut": dn.ascii_lut is not None and dn.use_ids_path,
         "has_gpu_bpe_backend": dn.bpe_backend is not None,
         "has_cached_lmm": dn.lmm_bpe is not None,
         "padding_side": dn.padding_side,
@@ -181,18 +210,9 @@ def cmd_info(args) -> int:
 
 def cmd_encode(args) -> int:
     device = args.device or _default_device()
-    hf, dn = _build_dnatok(args.model, device)
-    ids = dn.encode_batch_to_ids([args.seq])[0].tolist()
-    # Strip pad
-    pad = int(dn.id_pad)
-    if dn.padding_side == "left":
-        j = 0
-        while j < len(ids) and ids[j] == pad: j += 1
-        ids = ids[j:]
-    else:
-        j = len(ids)
-        while j > 0 and ids[j - 1] == pad: j -= 1
-        ids = ids[:j]
+    _, dn = _build_dnatok(args.model)
+    ids_dev, mask_dev = dn.encode_batch_to_device([args.seq], device=device)
+    ids = ids_dev[0][mask_dev[0].bool()].cpu().tolist()
     payload = {
         "model": args.model,
         "sequence": args.seq[:80] + ("..." if len(args.seq) > 80 else ""),
@@ -205,46 +225,48 @@ def cmd_encode(args) -> int:
     return 0
 
 
-def cmd_validate(args) -> int:
-    """Compare DNAtok output vs HF reference on n random ACGT sequences."""
+def cmd_certify(args) -> int:
+    from dnatok.certify import certify
     device = args.device or _default_device()
-    hf, dn = _build_dnatok(args.model, device)
-    rng = random.Random(args.seed)
-    # Fixed-length sequences so the test exercises whichever fast path
-    # the model uses, without dragging in partial-tail or variable-length
-    # edge cases that have their own dedicated tests.
-    seqs = ["".join(rng.choices("ACGT", k=args.window)) for _ in range(args.n)]
-    ids_dn = dn.encode_batch_to_ids(seqs).cpu().tolist()
-    pad = int(dn.id_pad)
+    hf = _load_tokenizer(args.model)
+    cert = certify(hf, device=device, n_random=args.n, window_bp=args.window)
+    payload = cert.to_dict()
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(cert.to_json(indent=2) + "\n", encoding="utf-8")
+    _emit(payload, args.json)
+    return 0 if cert.verified_exact else 1
 
-    # Use the __call__ API (not .encode()) — some fast tokenisers (e.g.
-    # NTv2 BertTokenizerFast) honour `add_special_tokens=False` only on
-    # the call-style API; `.encode()` may still prepend CLS / BOS.
-    hf_batch = hf(seqs, add_special_tokens=False, padding=False, truncation=False,
-                  return_tensors=None)["input_ids"]
+
+def cmd_validate(args) -> int:
+    device = args.device or _default_device()
+    hf, dn = _build_dnatok(args.model)
+    rng = random.Random(args.seed)
+    alphabet = "acgt" if "glm2" in args.model.lower() else "ACGTN"
+    seqs = ["".join(rng.choices(alphabet, k=args.window)) for _ in range(args.n)]
+    ids_dev, mask_dev = dn.encode_batch_to_device(seqs, device=device)
+    ids_cpu = ids_dev.cpu()
+    mask_cpu = mask_dev.cpu().bool()
+
+    hf_batch = hf(
+        seqs, add_special_tokens=False, padding=False, truncation=False, return_tensors=None
+    )["input_ids"]
     n_match = n_mismatch = 0
     first_mismatch = None
     for i, s in enumerate(seqs):
         hf_ids = hf_batch[i]
         if hasattr(hf_ids, "tolist"):
             hf_ids = hf_ids.tolist()
-        # Strip pad from DNAtok row
-        row = ids_dn[i]
-        if dn.padding_side == "left":
-            j = 0
-            while j < len(row) and row[j] == pad: j += 1
-            dn_ids = row[j:]
-        else:
-            j = len(row)
-            while j > 0 and row[j - 1] == pad: j -= 1
-            dn_ids = row[:j]
+        dn_ids = ids_cpu[i][mask_cpu[i]].tolist()
         if list(dn_ids) == list(hf_ids):
             n_match += 1
         else:
             n_mismatch += 1
             if first_mismatch is None:
                 first_mismatch = {
-                    "i": i, "seq_head": s[:40],
+                    "i": i,
+                    "seq_head": s[:40],
                     "dnatok_head": list(dn_ids)[:8],
                     "hf_head": list(hf_ids)[:8],
                 }
@@ -262,32 +284,39 @@ def cmd_validate(args) -> int:
 
 
 def cmd_bench(args) -> int:
-    """Measure pre-tokenization throughput (DNAtok vs HF Rust threaded)."""
+    import torch
     device = args.device or _default_device()
     os.environ["RAYON_NUM_THREADS"] = str(args.hf_threads)
     os.environ["TOKENIZERS_PARALLELISM"] = "true" if args.hf_threads > 1 else "false"
-    hf, dn = _build_dnatok(args.model, device)
+    hf, dn = _build_dnatok(args.model)
     rng = random.Random(args.seed)
-    seqs = ["".join(rng.choices("ACGT", k=args.window)) for _ in range(args.n)]
+    alphabet = "acgt" if "glm2" in args.model.lower() else "ACGT"
+    seqs = ["".join(rng.choices(alphabet, k=args.window)) for _ in range(args.n)]
     bp_total = sum(len(s) for s in seqs)
-    # Warmup
-    _ = hf(seqs[: min(args.chunk, args.n)], add_special_tokens=False)
-    _ = dn.encode_batch_to_ids(seqs[: min(args.chunk, args.n)])
 
-    # HF
+    _ = hf(seqs[: min(args.chunk, args.n)], add_special_tokens=False, padding="longest", return_tensors="pt")
+    _ = dn.encode_batch_to_device(seqs[: min(args.chunk, args.n)], device=device)
+    if device == "cuda":
+        torch.cuda.synchronize()
+
+    shards_hf = []
     t0 = time.perf_counter()
     for i in range(0, args.n, args.chunk):
-        _ = hf(seqs[i : i + args.chunk], add_special_tokens=False)
+        shards_hf.append(
+            hf(seqs[i : i + args.chunk], add_special_tokens=False, padding="longest", return_tensors="pt")["input_ids"]
+        )
     t_hf = time.perf_counter() - t0
 
-    # DNAtok
-    import torch
-    if device == "cuda": torch.cuda.synchronize()
+    shards_dn = []
+    if device == "cuda":
+        torch.cuda.synchronize()
     t0 = time.perf_counter()
     for i in range(0, args.n, args.chunk):
-        _ = dn.encode_batch_to_ids(seqs[i : i + args.chunk])
-        if device == "cuda": torch.cuda.synchronize()
+        shards_dn.append(dn.encode_batch_to_device(seqs[i : i + args.chunk], device=device))
+    if device == "cuda":
+        torch.cuda.synchronize()
     t_dn = time.perf_counter() - t0
+
     payload = {
         "model": args.model,
         "n_sequences": args.n,
@@ -308,56 +337,47 @@ def cmd_bench(args) -> int:
 
 
 def cmd_demo(args) -> int:
-    """End-to-end: info → encode → validate (n=50) → bench (small)."""
     print("=" * 70)
-    print(f"DNAtok demo — model={args.model}")
+    print(f"DNAtok demo -- model={args.model}")
     print("=" * 70)
-
-    # info
     print("\n[1/4] tokenizer info ...")
     args.json = False
     cmd_info(args)
 
-    # encode a tiny sample
     print("\n[2/4] encode a sample sequence ...")
-    sample = args.sample or "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"
-    saved_seq = getattr(args, "seq", None)
+    sample = args.sample or ("acgt" * 15 if "glm2" in args.model.lower() else "ACGT" * 15)
     args.seq = sample
     cmd_encode(args)
-    if saved_seq is not None:
-        args.seq = saved_seq
 
-    # bit-identity validate (n=50 is fast)
-    print("\n[3/4] bit-identity vs HF (n=50, random ACGT seqs, win≤256bp) ...")
-    args.n = 50
+    print("\n[3/4] SHA-256 parity certification vs upstream ...")
+    args.n = 64
     args.window = 256
-    args.seed = 42
-    rc = cmd_validate(args)
+    args.out = None
+    rc = cmd_certify(args)
     if rc != 0:
-        print(f"  ✗ bit-identity FAILED — see first_mismatch above")
+        print("  FAIL: parity mismatch")
         return rc
-    print(f"  ✓ bit-identity PASS")
+    print("  PASS: 100% certified bit-identical")
 
-    # tiny benchmark
-    print("\n[4/4] tiny benchmark (n=100, win=1024, chunk=32, HF threads=4) ...")
-    args.n = 100
+    print("\n[4/4] quick throughput benchmark (n=256, win=1024, chunk=64, HF threads=8) ...")
+    args.n = 256
     args.window = 1024
-    args.chunk = 32
-    args.hf_threads = 4
+    args.chunk = 64
+    args.hf_threads = 8
     args.seed = 11
     return cmd_bench(args)
 
 
 def cmd_list_models(args) -> int:
-    rows = []
-    for fam, (hf_id, path, tested, notes) in MODEL_REGISTRY.items():
-        rows.append({"family": fam, "hf_id": hf_id, "path": path,
-                     "tested_on": tested, "notes": notes})
+    rows = [
+        {"configuration": fam, "hf_id": hf_id, "backend": path, "tested_on": tested, "notes": notes}
+        for fam, (hf_id, path, tested, notes) in MODEL_REGISTRY.items()
+    ]
     if args.json:
-        json.dump(rows, sys.stdout, indent=2); print()
+        json.dump(rows, sys.stdout, indent=2)
+        print()
     else:
         widths = {k: max(len(k), max(len(str(r[k])) for r in rows)) for k in rows[0]}
-        # header
         print("  " + "  ".join(k.ljust(widths[k]) for k in rows[0]))
         print("  " + "  ".join("-" * widths[k] for k in rows[0]))
         for r in rows:
@@ -365,57 +385,57 @@ def cmd_list_models(args) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(
         prog="dnatok",
-        description="GPU-native DNA tokenizer — bit-identical to Hugging Face.",
+        description="DNAtok: Bit-exact GPU-native tokenization across 16 genomic foundation-model families.",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    def _add_common(p, with_model=True):
+    def _add_common(p, with_model: bool = True) -> None:
         if with_model:
-            p.add_argument("--model", required=True,
-                           help="HuggingFace model id (e.g. zhihan1996/DNABERT-2-117M)")
+            p.add_argument("--model", required=True, help="Hugging Face model ID (e.g. zhihan1996/DNABERT-2-117M)")
         p.add_argument("--device", default=None, help="cuda | cpu (default: auto)")
-        p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+        p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
-    p = sub.add_parser("info", help="Print tokenizer family + fast path")
+    p = sub.add_parser("info", help="Inspect discovered fast path and tokenizer metadata")
     _add_common(p)
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("encode", help="Encode a single sequence")
+    p = sub.add_parser("encode", help="Encode a single DNA sequence")
     _add_common(p)
-    p.add_argument("--seq", required=True, help="DNA sequence (ACGT[N])")
+    p.add_argument("--seq", required=True, help="DNA sequence")
     p.set_defaults(func=cmd_encode)
 
-    p = sub.add_parser("validate", help="Bit-identity vs HF on N random sequences")
+    p = sub.add_parser("certify", help="Issue a SHA-256 structural and empirical parity certificate")
     _add_common(p)
-    p.add_argument("--n", type=int, default=500, help="Number of sequences (default 500)")
-    p.add_argument("--window", type=int, default=1024,
-                   help="Max window length in bp (default 1024)")
+    p.add_argument("--n", type=int, default=128)
+    p.add_argument("--window", type=int, default=1024)
+    p.add_argument("--out", default=None, help="Optional JSON certificate output path")
+    p.set_defaults(func=cmd_certify)
+
+    p = sub.add_parser("validate", help="Verify bit-identical output against upstream reference")
+    _add_common(p)
+    p.add_argument("--n", type=int, default=1000)
+    p.add_argument("--window", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
     p.set_defaults(func=cmd_validate)
 
-    p = sub.add_parser("bench", help="Pre-tokenization benchmark vs HF")
+    p = sub.add_parser("bench", help="Symmetric tokenization throughput benchmark")
     _add_common(p)
-    p.add_argument("--n", type=int, default=1000, help="Number of sequences (default 1000)")
-    p.add_argument("--window", type=int, default=4096,
-                   help="Window length in bp (default 4096)")
-    p.add_argument("--chunk", type=int, default=32, help="Batch size (default 32)")
-    p.add_argument("--hf-threads", type=int, default=8,
-                   help="RAYON_NUM_THREADS for HF baseline (default 8)")
+    p.add_argument("--n", type=int, default=1024)
+    p.add_argument("--window", type=int, default=1024)
+    p.add_argument("--chunk", type=int, default=64)
+    p.add_argument("--hf-threads", type=int, default=8)
     p.add_argument("--seed", type=int, default=11)
     p.set_defaults(func=cmd_bench)
 
-    p = sub.add_parser("demo", help="Run info + encode + validate + small bench end-to-end")
+    p = sub.add_parser("demo", help="Run info + encode + certify + quick bench")
     _add_common(p)
-    p.add_argument("--sample", default=None, help="Sample sequence for the encode step")
+    p.add_argument("--sample", default=None)
     p.set_defaults(func=cmd_demo)
 
-    p = sub.add_parser("list-models", help="Print the validated model registry")
+    p = sub.add_parser("list-models", help="List all 19 validated open-weight model configurations")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list_models)
 

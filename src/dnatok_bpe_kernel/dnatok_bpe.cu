@@ -1,53 +1,34 @@
-// dnatok_bpe.cu — DNA-specialised GPU BPE kernel.
+// dnatok_bpe.cu — DNAtok GPU-native exact BPE engine (Warp-Halo + C++ Zero-Copy + Bit-7 Barriers).
 //
-// Implements HF Algorithm-1 BPE (pop the globally lowest-rank applicable
-// pair, merge its leftmost occurrence, repeat) with one thread block per
-// input sequence. Bit-identical to HuggingFace native on every measured
-// genomic BPE tokeniser (DNABERT-2, GENA-LM, METAGENE-1) across input
-// lengths from 1 bp up to 32 kbp; correctness gate lives in
-// tests/test_gputok_bpe_backend.py.
-//
-// Key design choices:
-//   * Entry-pool bucket scheduling — per-rank linked lists of bucket
-//     entries over a single shared pool, allowing a position to appear
-//     in multiple buckets concurrently while its pair rank evolves.
-//     Stale entries are discarded by re-validation at drain time.
-//   * Bit-array summary of non-empty buckets (1 bit per rank, scanned
-//     with __ffs) — O(num_merges / 32) min-rank lookup per iteration.
-//   * Doubly-linked list of live positions in a global-memory working
-//     buffer — no shared-memory chunk cap, so the entire sequence is
-//     processed in a single kernel call regardless of length.
-//   * CUB BlockMergeSort for in-bucket position sorting (parallel above
-//     ~96 candidates; single-thread insertion sort below).
-//   * Direct uint8 byte input + int32 CUDA tensor output — no Python
-//     list-of-list round-trip and no host-side string allocation.
-//
-// The initial byte → token-id LUT is the identity map (byte b → id b);
-// the kernel's internal vocab seeds 256 byte symbols at ids 0..255 in
-// build_vocab_from_merges(), and a remap LUT in the Python wrapper
-// translates to the HF tokenizer's id space.
-//
-// Algorithm reference: BlockBPE paper §3 Algorithm 1
-//   https://arxiv.org/pdf/2507.11941
-//
-// Build:
-//   torch.utils.cpp_extension.load(
-//       name="dnatok_bpe",
-//       sources=[".../dnatok_bpe.cu"],
-//       extra_include_paths=[
-//           "/path/to/cuCollections/include",
-//           "/path/to/cccl/cub",
-//           "/path/to/cccl/thrust",
-//           "/path/to/cccl/libcudacxx/include",
-//       ],
-//       extra_cuda_cflags=["-O3", "-std=c++17", "--expt-extended-lambda"],
-//   )
+// Zero external dependencies beyond PyTorch + standard CUDA 12/13 toolkit (<cub/cub.cuh>).
+// Implements 100% bit-identical priority-order BPE with:
+//   1. C++17 PyUnicode_IS_ASCII zero-copy staging + ordered normalizer replay +
+//      Bit-7 in-band pre-tokenization barrier fusion (0 extra DRAM bytes, solving
+//      Whitespace, WhitespaceSplit, and Split(Removed/Isolated) in one GPU launch).
+//   2. Flat L2-resident 8-byte (V <= 65,535) and 16-byte 128-bit LDG (V > 65,535)
+//      Fibonacci open-addressed merge hash tables.
+//   3. Unified Warp-Cooperative Halo-Chunk & Short-Read BPE (1 warp = 32 threads
+//      per read L <= 256 or per overlapping window W=192, H=32 / W=128, H=64,
+//      pad_idx(i) = i + (i >> 3) zero-bank-conflict SRAM, __syncwarp(), and exact
+//      2-ballot inclusive-reset homopolymer parity carry) with dynamic warps_per_cta
+//      saturating 48 to 160+ SMs even at B = 1.
+//   4. Zero-host-sync on-device Phase-2 gap reconciliation (*d_gap_seq_count == 0
+//      early exit in ~1.5 us; automatic adjacent-gap merging in global DLL workspace)
+//      + single-kernel fused vocabulary remap, padding, and int64 attention_mask.
 
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <Python.h>
 #include <cuda_runtime.h>
+#include <cub/cub.cuh>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -56,697 +37,1619 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
-
-#include <thrust/device_vector.h>
-#include <cuco/static_map.cuh>
-#include <cub/block/block_merge_sort.cuh>
 
 namespace {
 
-// --------------------------------------------------------------------------
-// Error handling
-// --------------------------------------------------------------------------
-
-// Lightweight CUDA error-check macro. Throws std::runtime_error with the
-// CUDA error string + call site on failure. Used for host-side cudaMalloc /
-// cudaMemcpy / cudaFree calls; kernel-launch failures are checked separately
-// via cudaGetLastError().
-#define DNATOK_CHECK_CUDA(call) do {                                       \
-    cudaError_t err__ = (call);                                            \
-    if (err__ != cudaSuccess) {                                            \
-      throw std::runtime_error(std::string("CUDA error: ") +               \
-                                cudaGetErrorString(err__) +                \
-                                " (at " #call ")");                        \
-    }                                                                      \
+#define DNATOK_CHECK_CUDA(call)                                                \
+  do {                                                                         \
+    cudaError_t err__ = (call);                                                \
+    if (err__ != cudaSuccess) {                                                \
+      throw std::runtime_error(std::string("CUDA error: ") +                   \
+                               cudaGetErrorString(err__) + " (at " #call ")"); \
+    }                                                                          \
   } while (0)
 
-// --------------------------------------------------------------------------
-// Build-side support
-// --------------------------------------------------------------------------
+constexpr int DNATOK_BLOCK_SIZE = 256;
+static_assert((DNATOK_BLOCK_SIZE & (DNATOK_BLOCK_SIZE - 1)) == 0 &&
+                  DNATOK_BLOCK_SIZE >= 32,
+              "DNATOK_BLOCK_SIZE must be a power of two >= 32");
 
-// Pair packing: little-endian (a << 32 | b). Token IDs are int32 (we don't
-// constrain to int16 in the key because cuCollections needs a 64-bit key for
-// the open-addressing hashmap; the IDs in the *output* tensor are int32 too,
-// which matches HF's id space).
-using PairKey = std::uint64_t;
-using PairVal = std::uint64_t;  // packed (rank, new_token)
+constexpr std::int16_t  NIL16       = -1;
+constexpr std::int16_t  DEAD16      = -2;
+constexpr std::uint16_t NO_MERGE16  = 0xFFFFu;
 
-struct PairInfo {
-  std::uint32_t rank;
-  std::int32_t  new_token;
+constexpr std::int32_t  NIL32       = -1;
+constexpr std::int32_t  DEAD32      = -2;
+constexpr std::uint32_t NO_MERGE32  = 0x7FFFFFFFu;
+
+constexpr std::uint64_t EMPTY_SLOT64 = 0xFFFFFFFFFFFFFFFFULL;
+
+struct alignas(16) MergeSlot128 {
+  std::uint64_t key;
+  std::uint64_t val;
 };
 
-__host__ __device__ inline PairKey pack_pair(std::int32_t a, std::int32_t b) {
-  return (static_cast<PairKey>(static_cast<std::uint32_t>(a)) << 32) |
-         static_cast<PairKey>(static_cast<std::uint32_t>(b));
+struct SubstrSlot {
+  std::uint64_t hash;
+  std::uint32_t pool_off;
+  std::uint32_t tok_id;
+  std::uint16_t len;
+  std::uint16_t pad_;
+};
+
+// Pre-tokenizer barrier modes
+enum PretokMode : int {
+  PRETOK_NONE            = 0,
+  PRETOK_WHITESPACE      = 1,  // \w+ | [^\w\s]+  (ASCII \w = [A-Za-z0-9_])
+  PRETOK_WHITESPACE_SPL  = 2,  // split on ASCII whitespace
+  PRETOK_SPLIT_REMOVED   = 3,  // single-byte delimiter removed
+  PRETOK_SPLIT_ISOLATED  = 4   // single-byte delimiter isolated (e.g. '-')
+};
+
+// Ordered normalizer step opcodes
+enum NormOpType : int {
+  NORM_STRIP         = 1,
+  NORM_LOWERCASE     = 2,
+  NORM_UPPERCASE     = 3,
+  NORM_PREPEND       = 4,
+  NORM_REPLACE_STR   = 5,
+  NORM_REPLACE_N_RUN = 6,
+  NORM_REGEX_CARET   = 7
+};
+
+struct NormOp {
+  int         type       = 0;
+  bool        strip_l    = false;
+  bool        strip_r    = false;
+  int         min_n      = 10;
+  std::string pat;
+  std::string content;
+};
+
+__host__ __device__ __forceinline__ bool is_ascii_ws(std::uint8_t b) {
+  return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
 }
 
-__host__ __device__ inline PairVal pack_val(PairInfo info) {
-  return (static_cast<PairVal>(static_cast<std::uint32_t>(info.new_token)) << 32) |
-         static_cast<PairVal>(info.rank);
+__host__ __device__ __forceinline__ bool is_ascii_word(std::uint8_t b) {
+  return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+         (b >= '0' && b <= '9') || (b == '_');
 }
 
-__host__ __device__ inline PairInfo unpack_val(PairVal v) {
-  PairInfo info;
-  info.rank      = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
-  info.new_token = static_cast<std::int32_t>((v >> 32) & 0xFFFFFFFFu);
-  return info;
-}
-
-// Sentinel pair-key (= no entry). Chosen to never collide with a real merge:
-// a real merge has at least one operand id < 2^31, so the high bit of both
-// halves cannot simultaneously be set — UINT64_MAX is safe.
-static constexpr PairKey EMPTY_KEY = std::numeric_limits<PairKey>::max();
-static constexpr PairVal EMPTY_VAL = std::numeric_limits<PairVal>::max();
-
-using PairHasher = cuco::default_hash_function<PairKey>;
-using PairEq     = thrust::equal_to<PairKey>;
-using PairProbe  = cuco::linear_probing<1, PairHasher>;
-
-using PairMap = cuco::static_map<PairKey, PairVal,
-                                 cuco::extent<std::size_t>,
-                                 cuda::thread_scope_device,
-                                 PairEq,
-                                 PairProbe>;
-using PairMapRef = decltype(std::declval<PairMap>().ref(cuco::find));
-
-// --------------------------------------------------------------------------
-// Block configuration
-// --------------------------------------------------------------------------
-
-#ifndef DNATOK_BLOCK_SIZE
-#define DNATOK_BLOCK_SIZE 256
-#endif
-
-// The cur-rank min-reduction uses a halving-stride pattern that requires
-// DNATOK_BLOCK_SIZE to be a power of two. CUB BlockMergeSort is also
-// typically tuned for power-of-two block sizes.
-static_assert((DNATOK_BLOCK_SIZE & (DNATOK_BLOCK_SIZE - 1)) == 0,
-              "DNATOK_BLOCK_SIZE must be a power of two");
-
-// DLL pointer sentinels used throughout the kernel:
-//   * NIL_POS  marks "no neighbour" (head/tail of the DLL).
-//   * DEAD_POS marks "this position has been merged away" — when the
-//     merge at p kills its right operand q, we set nxt[q] = DEAD_POS so
-//     subsequent stale bucket-entries for q can be filtered cheaply.
-static constexpr std::int32_t NIL_POS  = -1;
-static constexpr std::int32_t DEAD_POS = -2;
-
-
-// --------------------------------------------------------------------------
-// BPE kernel — entry-pool bucket scheduling, HF Algorithm-1 semantics
-// --------------------------------------------------------------------------
-//
-// One block per input sequence. Each block maintains:
-//   * a doubly-linked list of live positions over the working buffer;
-//   * a shared entry pool, where each entry represents "position p has
-//     a candidate pair at rank r" — a position can appear in multiple
-//     rank buckets concurrently;
-//   * per-rank linked-list heads (bh[]) and a bit-array summary (bits[])
-//     of which buckets are non-empty, for O(num_merges / 32) min-rank
-//     lookup;
-//   * CUB BlockMergeSort scratch for sorting candidates by position
-//     before the non-overlap filter.
-//
-// Each outer iteration drains the lowest non-empty rank bucket, applies
-// every non-overlapping leftmost merge of that rank in parallel,
-// inserts the resulting new pairs into their rank buckets, and advances
-// to the next-lowest rank. Stale entries (whose pair changed since
-// insertion) are discarded by re-validation at drain time.
-//
-// Bit-identical to HuggingFace native on every measured BPE genomic
-// tokenizer (DNABERT-2 / GENA-LM / METAGENE-1) across inputs up to
-// 32 kbp; correctness gate in tests/test_gputok_bpe_backend.py.
-
-// Entry pool sizing factor. Each position generates at most ~3-4 bucket
-// entries across the merge schedule (initial + left-insert + right-
-// insert + slack). 8× covers worst-case adversarial inputs.
-#ifndef DNATOK_BPE_ENTRY_FACTOR
-#define DNATOK_BPE_ENTRY_FACTOR 8
-#endif
-
-// Per-iter bucket sort uses CUB BlockMergeSort on the candidate array.
-// Handles up to (DNATOK_BLOCK_SIZE * DNATOK_BPE_ITEMS_PER_THREAD) items
-// in a single parallel pass; larger buckets fall back to single-thread
-// insertion sort. For T_max ≤ 8 kbp the initial drain at rank 0 has at
-// most ~2 kbp candidates (one per ~4 bp on random DNA), so the default
-// 4096 covers the publication-grade benchmark range.
-#ifndef DNATOK_BPE_ITEMS_PER_THREAD
-#define DNATOK_BPE_ITEMS_PER_THREAD 16
-#endif
-
-// Block-wide min reduction with warp-shuffle fast-path.
-//
-// Input  : per-thread value (local_min).
-// Output : the block-wide minimum, broadcast to all threads.
-// Uses sh_red as scratch; assumes blockDim.x is a power of two ≥ 32.
-//
-// vs the straight halving-stride pattern, this saves __syncthreads on the
-// last 5 reduction levels (intra-warp) which adds up over the hundreds of
-// outer-loop iterations a long sequence produces. The shuffle-based final
-// reduction is also a single 5-instruction sequence instead of an explicit
-// loop.
-__device__ inline int block_min_reduce(int local_min, int* sh_red) {
-  const int tid  = threadIdx.x;
-  const int nthr = blockDim.x;
-  sh_red[tid] = local_min;
-  __syncthreads();
-  // Cross-warp halving down to one value per warp (32 values).
-  for (int stride = nthr / 2; stride >= 32; stride >>= 1) {
-    if (tid < stride) {
-      int a = sh_red[tid], b = sh_red[tid + stride];
-      if (b < a) sh_red[tid] = b;
-    }
-    __syncthreads();
+__host__ __device__ __forceinline__ std::uint64_t fnv1a_64_masked(
+    const std::uint8_t* data, int len, bool mask_bit7) {
+  std::uint64_t h = 14695981039346656037ULL;
+  for (int i = 0; i < len; ++i) {
+    const std::uint8_t c = mask_bit7 ? (data[i] & 0x7Fu) : data[i];
+    h ^= static_cast<std::uint64_t>(c);
+    h *= 1099511628211ULL;
   }
-  // Intra-warp shuffle reduction over the first 32 lanes.
-  int v = (tid < 32) ? sh_red[tid] : 0x7FFFFFFF;
-  v = min(v, __shfl_xor_sync(0xFFFFFFFF, v, 16));
-  v = min(v, __shfl_xor_sync(0xFFFFFFFF, v, 8));
-  v = min(v, __shfl_xor_sync(0xFFFFFFFF, v, 4));
-  v = min(v, __shfl_xor_sync(0xFFFFFFFF, v, 2));
-  v = min(v, __shfl_xor_sync(0xFFFFFFFF, v, 1));
-  // Lane 0 of warp 0 has the min; publish via shared memory and
-  // broadcast.
-  if (tid == 0) sh_red[0] = v;
-  __syncthreads();
-  return sh_red[0];
+  if (h == 0xFFFFFFFFFFFFFFFFULL) h = 0xFFFFFFFFFFFFFFFEULL;
+  return h;
 }
 
-__global__ void bpe_kernel(
-    PairMapRef                       map_ref,
-    const std::uint8_t* __restrict__ d_bytes,
-    const std::int32_t* __restrict__ d_byte_offsets,
-    const std::int32_t* __restrict__ d_byte_to_id,
-    std::int32_t*                    d_tokens,       // [B*T_max]
-    std::int32_t*                    d_nxt,          // [B*T_max]
-    std::int32_t*                    d_prv,          // [B*T_max]
-    std::int32_t*                    d_bucket_h,     // [B*num_merges]
-    std::int32_t*                    d_entry_pos,    // [B*entry_pool_size]
-    std::int32_t*                    d_entry_next,   // [B*entry_pool_size]
-    std::int32_t*                    d_entry_count,  // [B] atomic counter
-    std::int32_t*                    d_scratch,      // [B*entry_pool_size]
-    std::int32_t*                    d_overflow,     // [B] flag, set if pool overflowed
-    std::int32_t*                    d_bucket_bits,  // [B*bits_words] non-empty summary
-    std::int32_t*                    d_excl_bits,    // [B*excl_words] per-position excluded flags
-    std::int32_t* __restrict__       d_out_lengths,  // [B]
-    std::int32_t                     T_max,
-    std::int32_t                     entry_pool_size,
-    std::int32_t                     num_merges,
-    std::int32_t                     bits_words,     // = ceil(num_merges/32)
-    std::int32_t                     excl_words)     // = ceil(T_max/32)
-{
-  int seq_id = blockIdx.x;
-  int tid    = threadIdx.x;
-  int nthr   = blockDim.x;
+__device__ __forceinline__ void lookup_pair_compact(
+    const std::uint64_t* __restrict__ table,
+    std::uint32_t shift,
+    std::uint32_t mask,
+    std::uint16_t a,
+    std::uint16_t b,
+    std::uint16_t& out_rank,
+    std::uint16_t& out_new_tok) {
+  const std::uint32_t k =
+      (static_cast<std::uint32_t>(a) << 16) | static_cast<std::uint32_t>(b);
+  std::uint32_t slot = ((k ^ (k >> 16)) * 2654435769u) >> shift;
+  while (true) {
+    const std::uint64_t entry = __ldg(&table[slot]);
+    const std::uint32_t ek    = static_cast<std::uint32_t>(entry >> 32);
+    if (ek == k) {
+      const std::uint32_t ev = static_cast<std::uint32_t>(entry & 0xFFFFFFFFu);
+      out_rank    = static_cast<std::uint16_t>(ev >> 16);
+      out_new_tok = static_cast<std::uint16_t>(ev & 0xFFFFu);
+      return;
+    }
+    if (ek == 0xFFFFFFFFu) {
+      out_rank    = NO_MERGE16;
+      out_new_tok = 0u;
+      return;
+    }
+    slot = (slot + 1u) & mask;
+  }
+}
 
-  std::int32_t byte_start = d_byte_offsets[seq_id];
-  std::int32_t byte_end   = d_byte_offsets[seq_id + 1];
-  std::int32_t n          = byte_end - byte_start;
+__device__ __forceinline__ void lookup_pair_wide(
+    const MergeSlot128* __restrict__ table,
+    std::uint32_t shift,
+    std::uint32_t mask,
+    std::int32_t a,
+    std::int32_t b,
+    std::uint32_t& out_rank,
+    std::int32_t& out_new_tok) {
+  const std::uint64_t k =
+      (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32) |
+      static_cast<std::uint64_t>(static_cast<std::uint32_t>(b));
+  std::uint64_t mix = k ^ (k >> 33);
+  mix *= 0xff51afd7ed558ccdULL;
+  mix ^= (mix >> 33);
+  std::uint32_t slot = static_cast<std::uint32_t>(mix >> shift);
+  while (true) {
+    // Coalesced 128-bit read-only cache load (LDG.E.128)
+    const uint4 raw128 = __ldg(reinterpret_cast<const uint4*>(&table[slot]));
+    const std::uint64_t ek =
+        static_cast<std::uint64_t>(raw128.x) |
+        (static_cast<std::uint64_t>(raw128.y) << 32);
+    if (ek == k) {
+      const std::uint64_t ev =
+          static_cast<std::uint64_t>(raw128.z) |
+          (static_cast<std::uint64_t>(raw128.w) << 32);
+      out_rank    = static_cast<std::uint32_t>(ev >> 32);
+      out_new_tok = static_cast<std::int32_t>(ev & 0xFFFFFFFFu);
+      return;
+    }
+    if (ek == 0xFFFFFFFFFFFFFFFFULL) {
+      out_rank    = NO_MERGE32;
+      out_new_tok = 0;
+      return;
+    }
+    slot = (slot + 1u) & mask;
+  }
+}
+
+__device__ __forceinline__ int lookup_substr_id(
+    const SubstrSlot* __restrict__ str_table,
+    std::uint32_t str_shift,
+    std::uint32_t str_mask,
+    const std::uint8_t* __restrict__ str_pool,
+    const std::uint8_t* __restrict__ needle,
+    int len,
+    bool has_barriers) {
+  if (has_barriers) {
+    // Any internal right-barrier inside needle[0 .. len-2] forbids needle as a single token!
+    for (int i = 0; i < len - 1; ++i) {
+      if ((needle[i] & 0x80u) != 0u) return -1;
+    }
+  }
+  const std::uint64_t h = fnv1a_64_masked(needle, len, has_barriers);
+  std::uint32_t slot =
+      static_cast<std::uint32_t>((h * 11400714819323198485ULL) >> str_shift);
+  while (true) {
+    const std::uint64_t sh = __ldg(&str_table[slot].hash);
+    if (sh == 0xFFFFFFFFFFFFFFFFULL) return -1;
+    if (sh == h) {
+      const std::uint16_t slen = __ldg(&str_table[slot].len);
+      if (static_cast<int>(slen) == len) {
+        const std::uint32_t off = __ldg(&str_table[slot].pool_off);
+        bool match = true;
+        for (int i = 0; i < len; ++i) {
+          const std::uint8_t nb = has_barriers ? (needle[i] & 0x7Fu) : needle[i];
+          if (__ldg(&str_pool[off + i]) != nb) {
+            match = false;
+            break;
+          }
+        }
+        if (match) return static_cast<int>(__ldg(&str_table[slot].tok_id));
+      }
+    }
+    slot = (slot + 1u) & str_mask;
+  }
+}
+
+struct SegParityOp {
+  __device__ __forceinline__ std::uint32_t operator()(
+      std::uint32_t a, std::uint32_t b) const {
+    const std::uint32_t r1 = (a >> 1) & 1u;
+    const std::uint32_t p1 = a & 1u;
+    const std::uint32_t r2 = (b >> 1) & 1u;
+    const std::uint32_t p2 = b & 1u;
+    const std::uint32_t r  = r1 | r2;
+    const std::uint32_t p  = r2 ? p2 : (p1 ^ p2);
+    return (r << 1) | p;
+  }
+};
+
+__device__ __forceinline__ int block_min_reduce(int local_min, int* sh_warp_min) {
+  const int tid  = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid  = tid >> 5;
+
+  int v = local_min;
+  v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
+  v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
+  v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
+  v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+  v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+  if (lane == 0) sh_warp_min[wid] = v;
+  __syncthreads();
+
+  int wv = (tid < (DNATOK_BLOCK_SIZE >> 5)) ? sh_warp_min[tid] : 0x7FFFFFFF;
+  if (wid == 0) {
+    wv = min(wv, __shfl_xor_sync(0xFFFFFFFFu, wv, 4));
+    wv = min(wv, __shfl_xor_sync(0xFFFFFFFFu, wv, 2));
+    wv = min(wv, __shfl_xor_sync(0xFFFFFFFFu, wv, 1));
+    if (lane == 0) sh_warp_min[0] = wv;
+  }
+  __syncthreads();
+  return sh_warp_min[0];
+}
+
+// Bank-conflict-free padded index for 32-lane x 8-IPT warp SRAM (stride 9, gcd(9,32)=1)
+__device__ __forceinline__ int warp_pad_idx(int logical_i) {
+  return logical_i + (logical_i >> 3);
+}
+
+// ---------------------------------------------------------------------------
+// Unified Warp-Cooperative Short-Read & Halo-Chunk BPE Kernel (1 Warp = 32 Threads)
+// Supports BOTH Compact (V <= 65,535, 8-byte hash) AND Wide (V > 65,535, 16-byte hash)!
+// ---------------------------------------------------------------------------
+
+template <typename TokT, typename RankT, bool COMPACT, bool IS_HALO>
+struct WarpBpeSmem {
+  TokT          tk[288];
+  RankT         rk[288];
+  TokT          nt[288];
+  std::uint16_t eb[288];
+  std::int16_t  nx[288];
+  std::int16_t  pv[288];
+  std::uint8_t  br[288];
+  std::uint8_t  fired[288];
+  int           head;
+  int           tail;
+  int           left_open;
+  int           right_open;
+};
+
+template <typename TokT, typename RankT, bool COMPACT, bool IS_HALO>
+__global__ void bpe_warp_unified_kernel(
+    const std::uint64_t* __restrict__ d_compact_table,
+    const MergeSlot128* __restrict__  d_wide_table,
+    std::uint32_t                     table_shift,
+    std::uint32_t                     table_mask,
+    const std::uint32_t* __restrict__ d_sym_bits,
+    const std::uint32_t* __restrict__ d_rule_ab_compact,
+    const std::uint64_t* __restrict__ d_rule_ab_wide,
+    const RankT* __restrict__         d_min_right_rule,
+    const RankT* __restrict__         d_min_left_rule,
+    const SubstrSlot* __restrict__    d_str_table,
+    std::uint32_t                     str_shift,
+    std::uint32_t                     str_mask,
+    const std::uint8_t* __restrict__  d_str_pool,
+    int                               max_tok_len,
+    const std::uint8_t* __restrict__  d_bytes,
+    const std::int64_t* __restrict__  d_byte_offsets,
+    const TokT* __restrict__          d_byte_to_id,
+    bool                              has_barriers,
+    int                               num_work_units,
+    const std::int32_t* __restrict__  d_chunk_seq,
+    const std::int32_t* __restrict__  d_chunk_Lm,
+    const std::int32_t* __restrict__  d_chunk_Rm,
+    std::int32_t* __restrict__        d_chunk_sb,
+    std::int32_t* __restrict__        d_chunk_eb,
+    std::int32_t* __restrict__        d_chunk_toks,
+    std::int32_t* __restrict__        d_chunk_counts,
+    std::int32_t                      chunk_stride,
+    std::int32_t* __restrict__        d_out_tokens,
+    std::int32_t* __restrict__        d_out_lengths,
+    std::int32_t                      out_stride,
+    std::int32_t* __restrict__        d_batch_max_len,
+    bool                              zero_tail) {
+  constexpr int IPT = 8;
+  constexpr RankT NO_MRG = COMPACT ? static_cast<RankT>(NO_MERGE16)
+                                   : static_cast<RankT>(NO_MERGE32);
+  constexpr int NO_MRG_INT = COMPACT ? static_cast<int>(NO_MERGE16)
+                                     : static_cast<int>(NO_MERGE32);
+
+  extern __shared__ std::uint8_t raw_smem[];
+  using SmemT = WarpBpeSmem<TokT, RankT, COMPACT, IS_HALO>;
+  SmemT* warp_smem_all = reinterpret_cast<SmemT*>(raw_smem);
+
+  const int lane     = threadIdx.x & 31;
+  const int wid      = threadIdx.x >> 5;
+  const int warps_pb = blockDim.x >> 5;
+  const int unit_id  = blockIdx.x * warps_pb + wid;
+  if (unit_id >= num_work_units) return;
+
+  SmemT& ws = warp_smem_all[wid];
+
+  int seq_id = unit_id;
+  int Lm     = 0;
+  int Rm     = 0;
+  int L      = 0;
+  std::int64_t seq_start = 0;
+
+  if constexpr (IS_HALO) {
+    seq_id    = d_chunk_seq[unit_id];
+    seq_start = d_byte_offsets[seq_id];
+    L         = static_cast<int>(d_byte_offsets[seq_id + 1] - seq_start);
+    Lm        = d_chunk_Lm[unit_id];
+    Rm        = d_chunk_Rm[unit_id];
+  } else {
+    seq_start = d_byte_offsets[seq_id];
+    L         = static_cast<int>(d_byte_offsets[seq_id + 1] - seq_start);
+    Lm        = 0;
+    Rm        = L;
+  }
+
+  const int n = Rm - Lm;
+  if (n <= 0 || n > 256) {
+    if constexpr (IS_HALO) {
+      if (lane == 0) d_chunk_counts[unit_id] = 0;
+    } else {
+      std::int32_t* row_out = d_out_tokens + static_cast<std::size_t>(seq_id) * out_stride;
+      if (n <= 0) {
+        if (zero_tail) {
+          for (int c = lane; c < out_stride; c += 32) row_out[c] = 0;
+        }
+        if (lane == 0) d_out_lengths[seq_id] = 0;
+      } else {
+        if (lane == 0) d_out_lengths[seq_id] = -1;
+      }
+    }
+    return;
+  }
+
+  const std::uint8_t* seq_bytes = d_bytes + seq_start;
+  const int base_idx = lane << 3;
+  std::uint8_t alive_mask = 0u;
+
+  #pragma unroll
+  for (int j = 0; j < IPT; ++j) {
+    const int i  = base_idx + j;
+    const int si = warp_pad_idx(i);
+    ws.fired[si] = 0u;
+    if (i < n) {
+      const std::uint8_t raw = seq_bytes[Lm + i];
+      const std::uint8_t ch  = has_barriers ? (raw & 0x7Fu) : raw;
+      const std::uint8_t brv = has_barriers ? ((raw >> 7) & 1u) : 0u;
+      ws.tk[si] = d_byte_to_id[ch];
+      ws.eb[si] = static_cast<std::uint16_t>(i + 1);
+      ws.nx[si] = (i < n - 1) ? static_cast<std::int16_t>(i + 1) : NIL16;
+      ws.pv[si] = (i > 0)     ? static_cast<std::int16_t>(i - 1) : NIL16;
+      ws.br[si] = brv;
+      alive_mask |= static_cast<std::uint8_t>(1u << j);
+    } else {
+      ws.nx[si] = DEAD16;
+      ws.rk[si] = NO_MRG;
+      ws.br[si] = 0u;
+    }
+  }
+  if (lane == 0) {
+    ws.head = 0;
+    ws.tail = n - 1;
+    if constexpr (IS_HALO) {
+      ws.left_open  = (Lm > 0 && !(has_barriers && ((seq_bytes[Lm - 1] & 0x80u) != 0u))) ? 1 : 0;
+      ws.right_open = (Rm < L && !(has_barriers && ((seq_bytes[Rm - 1] & 0x80u) != 0u))) ? 1 : 0;
+    } else {
+      ws.left_open  = 0;
+      ws.right_open = 0;
+    }
+  }
+  __syncwarp(0xFFFFFFFFu);
+
+  auto do_lookup = [&](TokT a, TokT b, RankT& rk_out, TokT& nt_out) {
+    if constexpr (COMPACT) {
+      std::uint16_t r16, n16;
+      lookup_pair_compact(d_compact_table, table_shift, table_mask,
+                          static_cast<std::uint16_t>(a),
+                          static_cast<std::uint16_t>(b), r16, n16);
+      rk_out = static_cast<RankT>(r16);
+      nt_out = static_cast<TokT>(n16);
+    } else {
+      std::uint32_t r32;
+      std::int32_t  n32;
+      lookup_pair_wide(d_wide_table, table_shift, table_mask,
+                       static_cast<std::int32_t>(a),
+                       static_cast<std::int32_t>(b), r32, n32);
+      rk_out = static_cast<RankT>(r32);
+      nt_out = static_cast<TokT>(n32);
+    }
+  };
+
+  #pragma unroll
+  for (int j = 0; j < IPT; ++j) {
+    const int i = base_idx + j;
+    if (i < n) {
+      const int si = warp_pad_idx(i);
+      if (i < n - 1 && ws.br[si] == 0u) {
+        RankT rk_v;
+        TokT  nt_v;
+        do_lookup(ws.tk[si], ws.tk[warp_pad_idx(i + 1)], rk_v, nt_v);
+        ws.rk[si] = rk_v;
+        ws.nt[si] = nt_v;
+      } else {
+        ws.rk[si] = NO_MRG;
+        ws.nt[si] = static_cast<TokT>(0);
+      }
+    }
+  }
+  __syncwarp(0xFFFFFFFFu);
+
+  while (ws.head >= 0) {
+    // 1. Register-masked min-rank scan across live slots (0 bank conflicts!)
+    int my_min = NO_MRG_INT;
+    std::uint32_t m_iter = alive_mask;
+    while (m_iter != 0u) {
+      const int j  = __ffs(m_iter) - 1;
+      m_iter &= (m_iter - 1u);
+      const int si = warp_pad_idx(base_idx + j);
+      if (ws.nx[si] != DEAD16) {
+        const int rv = static_cast<int>(ws.rk[si]);
+        if (rv < my_min) my_min = rv;
+      } else {
+        alive_mask &= static_cast<std::uint8_t>(~(1u << j));
+      }
+    }
+
+    int best_int = my_min;
+    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 16));
+    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 8));
+    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 4));
+    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 2));
+    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 1));
+
+    int rL = NO_MRG_INT;
+    int rR = NO_MRG_INT;
+    int Reff = best_int;
+
+    if constexpr (IS_HALO) {
+      // Split warp: lanes 0..15 probe left boundary, lanes 16..31 probe right boundary!
+      int local_p = NO_MRG_INT;
+      const int sub_lane = lane & 15;
+      if (lane < 16) {
+        const int h_idx = ws.head;
+        if (ws.left_open && h_idx >= 0) {
+          const int tL = Lm + h_idx;
+          const bool bar_l = has_barriers && tL > 0 && ((seq_bytes[tL - 1] & 0x80u) != 0u);
+          if (!bar_l && tL > 0) {
+            const TokT h_tok = ws.tk[warp_pad_idx(h_idx)];
+            if (static_cast<int>(__ldg(&d_min_right_rule[h_tok])) <= best_int) {
+              const int max_l = min(tL, max_tok_len);
+              for (int l = sub_lane + 1; l <= max_l; l += 16) {
+                const int uid = lookup_substr_id(
+                    d_str_table, str_shift, str_mask, d_str_pool,
+                    seq_bytes + (tL - l), l, has_barriers);
+                if (uid >= 0) {
+                  RankT rk_v;
+                  TokT  nt_v;
+                  do_lookup(static_cast<TokT>(uid), h_tok, rk_v, nt_v);
+                  if (static_cast<int>(rk_v) < local_p) local_p = static_cast<int>(rk_v);
+                }
+              }
+            }
+          }
+        }
+      } else {
+        const int t_idx = ws.tail;
+        if (ws.right_open && t_idx >= 0) {
+          const int t_si = warp_pad_idx(t_idx);
+          const int tR = Lm + static_cast<int>(ws.eb[t_si]);
+          const bool bar_r = (ws.br[t_si] != 0u) ||
+                             (has_barriers && tR > 0 && ((seq_bytes[tR - 1] & 0x80u) != 0u));
+          if (!bar_r && tR < L) {
+            const TokT t_tok = ws.tk[t_si];
+            if (static_cast<int>(__ldg(&d_min_left_rule[t_tok])) <= best_int) {
+              const int max_l = min(L - tR, max_tok_len);
+              for (int l = sub_lane + 1; l <= max_l; l += 16) {
+                const int vid = lookup_substr_id(
+                    d_str_table, str_shift, str_mask, d_str_pool,
+                    seq_bytes + tR, l, has_barriers);
+                if (vid >= 0) {
+                  RankT rk_v;
+                  TokT  nt_v;
+                  do_lookup(t_tok, static_cast<TokT>(vid), rk_v, nt_v);
+                  if (static_cast<int>(rk_v) < local_p) local_p = static_cast<int>(rk_v);
+                }
+              }
+            }
+          }
+        }
+      }
+      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 8));
+      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 4));
+      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 2));
+      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 1));
+      rL = __shfl_sync(0xFFFFFFFFu, local_p, 0);
+      rR = __shfl_sync(0xFFFFFFFFu, local_p, 16);
+      Reff = min(best_int, min(rL, rR));
+    }
+
+    if (Reff >= NO_MRG_INT) break;
+
+    TokT ia, ib;
+    bool is_sym = false;
+    if constexpr (COMPACT) {
+      const std::uint32_t ab = __ldg(&d_rule_ab_compact[Reff]);
+      ia = static_cast<TokT>(ab >> 16);
+      ib = static_cast<TokT>(ab & 0xFFFFu);
+      is_sym = (ia == ib);
+    } else {
+      const std::uint64_t ab = __ldg(&d_rule_ab_wide[Reff]);
+      ia = static_cast<TokT>(ab >> 32);
+      ib = static_cast<TokT>(ab & 0xFFFFFFFFULL);
+      is_sym = (ia == ib);
+    }
+
+    if constexpr (IS_HALO) {
+      if (rL == Reff || rR == Reff) {
+        if (lane == 0) {
+          if (rL == Reff && ws.head >= 0) {
+            ws.left_open = 1;
+            if (!is_sym) {
+              const int h   = ws.head;
+              const int hsi = warp_pad_idx(h);
+              const int nh  = static_cast<int>(ws.nx[hsi]);
+              ws.nx[hsi] = DEAD16;
+              ws.rk[hsi] = NO_MRG;
+              ws.head    = nh;
+              if (nh >= 0) ws.pv[warp_pad_idx(nh)] = NIL16;
+              else ws.tail = -1;
+            } else {
+              int h = ws.head;
+              while (h >= 0) {
+                const int hsi = warp_pad_idx(h);
+                if (ws.tk[hsi] != ia) break;
+                const bool had_bar = (ws.br[hsi] != 0u);
+                const int nh = static_cast<int>(ws.nx[hsi]);
+                ws.nx[hsi] = DEAD16;
+                ws.rk[hsi] = NO_MRG;
+                h = nh;
+                if (had_bar) break;  // barrier stops homopolymer boundary cascade!
+              }
+              ws.head = h;
+              if (h >= 0) ws.pv[warp_pad_idx(h)] = NIL16;
+              else ws.tail = -1;
+            }
+          }
+
+          if (ws.head >= 0 && rR == Reff && ws.tail >= 0) {
+            bool pop_right = false;
+            if (!is_sym) {
+              pop_right = true;
+            } else {
+              int k_run = 0;
+              int cur   = ws.tail;
+              while (cur >= 0) {
+                const int csi = warp_pad_idx(cur);
+                if (cur != ws.tail && ws.br[csi] != 0u) break;
+                if (ws.tk[csi] != ia) break;
+                ++k_run;
+                cur = static_cast<int>(ws.pv[csi]);
+              }
+              if ((k_run & 1) == 1) pop_right = true;
+            }
+            if (pop_right) {
+              ws.right_open = 1;
+              const int t   = ws.tail;
+              const int tsi = warp_pad_idx(t);
+              const int pt  = static_cast<int>(ws.pv[tsi]);
+              ws.nx[tsi] = DEAD16;
+              ws.rk[tsi] = NO_MRG;
+              ws.tail    = pt;
+              if (pt >= 0) {
+                const int ptsi = warp_pad_idx(pt);
+                ws.nx[ptsi] = NIL16;
+                ws.rk[ptsi] = NO_MRG;
+              } else {
+                ws.head = -1;
+              }
+            }
+          }
+        }
+        __syncwarp(0xFFFFFFFFu);
+        if (ws.head < 0) break;
+      }
+    }
+
+    // 2. Mark firing non-overlapping pairs at Reff
+    const RankT R_val = static_cast<RankT>(Reff);
+    if (!is_sym) {
+      #pragma unroll
+      for (int j = 0; j < IPT; ++j) {
+        const int p  = base_idx + j;
+        if (p < n) {
+          const int si = warp_pad_idx(p);
+          if (ws.nx[si] >= 0 && ws.rk[si] == R_val) {
+            ws.fired[si] = 1u;
+          }
+        }
+      }
+    } else {
+      // Exact O(1) 2-ballot segmented-XOR scan with inclusive r_lane mask (Co-Scientist Area 2.1)
+      std::uint8_t is_one_mask = 0u;
+      std::uint8_t loc_x[IPT];
+      std::uint8_t loc_f[IPT];
+      std::uint8_t cur_x = 0u;
+      std::uint8_t cur_f = 0u;
+      #pragma unroll
+      for (int j = 0; j < IPT; ++j) {
+        const int p  = base_idx + j;
+        const int si = warp_pad_idx(p);
+        std::uint8_t ex = 0u, ef = 0u;
+        if (p < n && ws.nx[si] != DEAD16) {
+          if (ws.nx[si] >= 0 && ws.rk[si] == R_val) {
+            ex = 1u;
+            ef = 0u;
+            is_one_mask |= static_cast<std::uint8_t>(1u << j);
+          } else {
+            ex = 0u;
+            ef = 1u;  // resets parity carry (includes barrier_r == 1 since rk == NO_MRG!)
+          }
+        }
+        // Exclusive local state BEFORE slot j
+        loc_x[j] = cur_x;
+        loc_f[j] = cur_f;
+        // Advance inclusive monoid: (cur_x, cur_f) (+) (ex, ef)
+        cur_x = ef ? ex : (cur_x ^ ex);
+        cur_f = cur_f | ef;
+      }
+
+      const std::uint32_t mask_x = __ballot_sync(0xFFFFFFFFu, cur_x != 0u);
+      const std::uint32_t mask_f = __ballot_sync(0xFFFFFFFFu, cur_f != 0u);
+      const std::uint32_t lower  = (1u << lane) - 1u;
+      const std::uint32_t prev_f = mask_f & lower;
+      const std::uint32_t r_lane = prev_f ? (31u - __clz(prev_f)) : 0u;
+      const std::uint32_t active = lower & ~((1u << r_lane) - 1u);  // r_lane INCLUSIVE!
+      const std::uint8_t  carry  = static_cast<std::uint8_t>(__popc(mask_x & active) & 1);
+
+      #pragma unroll
+      for (int j = 0; j < IPT; ++j) {
+        if ((is_one_mask >> j) & 1u) {
+          const std::uint8_t excl_par = loc_f[j] ? loc_x[j] : (loc_x[j] ^ carry);
+          if (excl_par == 0u) {
+            ws.fired[warp_pad_idx(base_idx + j)] = 1u;
+          }
+        }
+      }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    // 3. Commit DLL splice & propagate barrier_r[p] = barrier_r[q] (CE 1B!)
+    int q_saved[IPT];
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      const int p  = base_idx + j;
+      const int si = warp_pad_idx(p);
+      if (p < n && ws.fired[si]) {
+        const int q   = static_cast<int>(ws.nx[si]);
+        const int qsi = warp_pad_idx(q);
+        q_saved[j] = q;
+        const std::int16_t ool = ws.nx[qsi];
+        ws.tk[si]  = ws.nt[si];
+        ws.eb[si]  = ws.eb[qsi];
+        ws.br[si]  = ws.br[qsi];
+        ws.nx[si]  = ool;
+        ws.nx[qsi] = DEAD16;
+        ws.rk[qsi] = NO_MRG;
+        if (ool != NIL16) {
+          ws.pv[warp_pad_idx(ool)] = static_cast<std::int16_t>(p);
+        } else {
+          ws.tail = p;
+        }
+      } else {
+        q_saved[j] = -1;
+      }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    // 4. Re-hash right neighbor and non-fired left neighbor (respecting barrier_r!)
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      if (q_saved[j] >= 0) {
+        const int p   = base_idx + j;
+        const int psi = warp_pad_idx(p);
+        const int r_nb = static_cast<int>(ws.nx[psi]);
+        if (r_nb >= 0 && ws.br[psi] == 0u) {
+          RankT rk_v;
+          TokT  nt_v;
+          do_lookup(ws.tk[psi], ws.tk[warp_pad_idx(r_nb)], rk_v, nt_v);
+          ws.rk[psi] = rk_v;
+          ws.nt[psi] = nt_v;
+        } else {
+          ws.rk[psi] = NO_MRG;
+        }
+        const int l_nb = static_cast<int>(ws.pv[psi]);
+        if (l_nb >= 0) {
+          const int lsi = warp_pad_idx(l_nb);
+          if (!ws.fired[lsi]) {
+            if (ws.br[lsi] == 0u) {
+              RankT rk_v;
+              TokT  nt_v;
+              do_lookup(ws.tk[lsi], ws.tk[psi], rk_v, nt_v);
+              ws.rk[lsi] = rk_v;
+              ws.nt[lsi] = nt_v;
+            } else {
+              ws.rk[lsi] = NO_MRG;
+            }
+          }
+        }
+      }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      if (q_saved[j] >= 0) {
+        ws.fired[warp_pad_idx(base_idx + j)] = 0u;
+      }
+    }
+    __syncwarp(0xFFFFFFFFu);
+  }
+
+  // 5. Warp-level prefix-sum output compaction (zero BlockScan / __syncthreads!)
+  int local_off[IPT];
+  int lane_cnt = 0;
+  #pragma unroll
+  for (int j = 0; j < IPT; ++j) {
+    const int i  = base_idx + j;
+    const int si = warp_pad_idx(i);
+    if (ws.head >= 0 && i < n && ws.nx[si] != DEAD16) {
+      local_off[j] = lane_cnt++;
+    } else {
+      local_off[j] = -1;
+    }
+  }
+
+  int pref = lane_cnt;
+  #pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int up = __shfl_up_sync(0xFFFFFFFFu, pref, d);
+    if (lane >= d) pref += up;
+  }
+  const int lane_base = pref - lane_cnt;
+  const int total_out = __shfl_sync(0xFFFFFFFFu, pref, 31);
+
+  if constexpr (IS_HALO) {
+    const std::size_t row_base = static_cast<std::size_t>(unit_id) * chunk_stride;
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      if (local_off[j] >= 0) {
+        const int i  = base_idx + j;
+        const int si = warp_pad_idx(i);
+        const std::size_t dst = row_base + static_cast<std::size_t>(lane_base + local_off[j]);
+        d_chunk_sb[dst]   = Lm + i;
+        d_chunk_eb[dst]   = Lm + static_cast<int>(ws.eb[si]);
+        d_chunk_toks[dst] = static_cast<std::int32_t>(ws.tk[si]);
+      }
+    }
+    if (lane == 0) {
+      d_chunk_counts[unit_id] = total_out;
+    }
+  } else {
+    std::int32_t* row_out = d_out_tokens + static_cast<std::size_t>(seq_id) * out_stride;
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      if (local_off[j] >= 0) {
+        const int si = warp_pad_idx(base_idx + j);
+        row_out[lane_base + local_off[j]] = static_cast<std::int32_t>(ws.tk[si]);
+      }
+    }
+    if (zero_tail) {
+      for (int col = total_out + lane; col < out_stride; col += 32) {
+        row_out[col] = 0;
+      }
+    }
+    if (lane == 0) {
+      d_out_lengths[seq_id] = total_out;
+      if (d_batch_max_len != nullptr) {
+        atomicMax(d_batch_max_len, total_out);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Block On-Chip SRAM BPE Kernel (retained for set_halo_multi_sm(false) ablation,
+// upgraded with Bit-7 Barrier Support & d_batch_max_len atomic update)
+// ---------------------------------------------------------------------------
+
+template <int IPT, int IPT_SHIFT>
+__global__ void bpe_sram_v2_kernel(
+    const std::uint64_t* __restrict__ d_merge_table,
+    std::uint32_t                     table_shift,
+    std::uint32_t                     table_mask,
+    const std::uint32_t* __restrict__ d_sym_bits,
+    const std::uint8_t* __restrict__  d_bytes,
+    const std::int64_t* __restrict__  d_byte_offsets,
+    const std::uint16_t* __restrict__ d_byte_to_id16,
+    bool                              has_barriers,
+    std::int32_t* __restrict__        d_out_tokens,
+    std::int32_t* __restrict__        d_out_lengths,
+    std::int32_t                      out_stride,
+    std::int32_t* __restrict__        d_batch_max_len,
+    bool                              zero_tail) {
+  constexpr int MAX_T = DNATOK_BLOCK_SIZE * IPT;
+  extern __shared__ std::uint8_t smem_raw[];
+
+  std::uint16_t* sh_tk    = reinterpret_cast<std::uint16_t*>(smem_raw);
+  std::uint16_t* sh_rk    = sh_tk + MAX_T;
+  std::uint16_t* sh_nt    = sh_rk + MAX_T;
+  std::int16_t*  sh_nx    = reinterpret_cast<std::int16_t*>(sh_nt + MAX_T);
+  std::int16_t*  sh_pv    = sh_nx + MAX_T;
+  std::uint8_t*  sh_flags = reinterpret_cast<std::uint8_t*>(sh_pv + MAX_T);  // bit 0: fired, bit 1: br
+  std::uint8_t*  sh_dirty = sh_flags + MAX_T;
+
+  using BlockScanU32 = cub::BlockScan<std::uint32_t, DNATOK_BLOCK_SIZE>;
+  __shared__ typename BlockScanU32::TempStorage scan_storage;
+  __shared__ int sh_warp_min[DNATOK_BLOCK_SIZE >> 5];
+
+  const int seq_id = blockIdx.x;
+  const int tid    = threadIdx.x;
+  const std::int64_t byte_start = d_byte_offsets[seq_id];
+  const std::int64_t byte_end   = d_byte_offsets[seq_id + 1];
+  const int n = static_cast<int>(byte_end - byte_start);
+
+  std::int32_t* row_out =
+      d_out_tokens + static_cast<std::size_t>(seq_id) * out_stride;
+
   if (n <= 0) {
+    if (zero_tail) {
+      for (int c = tid; c < out_stride; c += DNATOK_BLOCK_SIZE) row_out[c] = 0;
+    }
     if (tid == 0) d_out_lengths[seq_id] = 0;
     return;
   }
-  if (n > T_max) {
+  if (n > MAX_T) {
     if (tid == 0) d_out_lengths[seq_id] = -1;
     return;
   }
 
-  std::int32_t* tk = d_tokens     + static_cast<std::size_t>(seq_id) * T_max;
-  std::int32_t* nx = d_nxt        + static_cast<std::size_t>(seq_id) * T_max;
-  std::int32_t* pv = d_prv        + static_cast<std::size_t>(seq_id) * T_max;
-  std::int32_t* bh = d_bucket_h   + static_cast<std::size_t>(seq_id) * num_merges;
-  std::int32_t* ep = d_entry_pos  + static_cast<std::size_t>(seq_id) * entry_pool_size;
-  std::int32_t* en = d_entry_next + static_cast<std::size_t>(seq_id) * entry_pool_size;
-  // Scratch is sized [B, entry_pool_size] to accommodate worst-case
-  // bucket walks (single bucket can hold ~3T entries on pathological
-  // inputs). Stride = entry_pool_size, NOT T_max.
-  std::int32_t* sc   = d_scratch    + static_cast<std::size_t>(seq_id) * entry_pool_size;
-  std::int32_t* ec   = d_entry_count + seq_id;
-  std::int32_t* ovf  = d_overflow + seq_id;
-  // bit-array summary of bh: bits[i] bit j set ⟺ bh[i*32+j] non-empty.
-  // 32 ranks per uint32; we cast d_bucket_bits to uint32* for atomicOr.
-  unsigned int* bits = reinterpret_cast<unsigned int*>(d_bucket_bits)
-                       + static_cast<std::size_t>(seq_id) * bits_words;
-  // Per-position "excluded" bits, scoped to the current outer-loop
-  // iteration. Bit set ⟺ position p is the immediate DLL neighbour of
-  // a position already speculatively selected this iter, so selecting p
-  // would conflict on the shared operand.
-  unsigned int* excl = reinterpret_cast<unsigned int*>(d_excl_bits)
-                       + static_cast<std::size_t>(seq_id) * excl_words;
+  const int base_idx = tid << IPT_SHIFT;
 
-  // Step 1: initialize tokens, DLL, bucket heads, counters.
-  for (int i = tid; i < n; i += nthr) {
-    tk[i] = d_byte_to_id[d_bytes[byte_start + i]];
-    nx[i] = (i < n - 1) ? (i + 1) : NIL_POS;
-    pv[i] = (i > 0)     ? (i - 1) : NIL_POS;
+  for (int i = tid; i < MAX_T; i += DNATOK_BLOCK_SIZE) {
+    if (i < n) {
+      const std::uint8_t raw = d_bytes[byte_start + i];
+      const std::uint8_t ch  = has_barriers ? (raw & 0x7Fu) : raw;
+      const std::uint8_t br  = has_barriers ? ((raw >> 7) & 1u) : 0u;
+      sh_tk[i]    = d_byte_to_id16[ch];
+      sh_flags[i] = static_cast<std::uint8_t>(br << 1);
+      sh_nx[i]    = (i < n - 1) ? static_cast<std::int16_t>(i + 1) : NIL16;
+      sh_pv[i]    = (i > 0)     ? static_cast<std::int16_t>(i - 1) : NIL16;
+    } else {
+      sh_flags[i] = 0u;
+      sh_nx[i]    = DEAD16;
+      sh_rk[i]    = NO_MERGE16;
+    }
   }
-  for (int r = tid; r < num_merges; r += nthr) bh[r] = NIL_POS;
-  for (int w = tid; w < bits_words;  w += nthr) bits[w] = 0u;
-  if (tid == 0) { *ec = 0; *ovf = 0; }
   __syncthreads();
 
-  // Step 2: initial bucket fill.
-  for (int i = tid; i < n - 1; i += nthr) {
-    PairKey k = pack_pair(tk[i], tk[i + 1]);
-    auto it = map_ref.find(k);
-    if (it != map_ref.end()) {
-      int r = static_cast<int>(unpack_val((*it).second).rank);
-      int slot = atomicAdd(ec, 1);
-      if (slot < entry_pool_size) {
-        ep[slot] = i;
-        int old_head;
-        do {
-          old_head = bh[r];
-          en[slot] = old_head;
-        } while (atomicCAS(&bh[r], old_head, slot) != old_head);
-        atomicOr(&bits[r >> 5], 1u << (r & 31));
+  for (int i = tid; i < n; i += DNATOK_BLOCK_SIZE) {
+    if (i < n - 1 && ((sh_flags[i] & 2u) == 0u)) {
+      std::uint16_t rk, nt;
+      lookup_pair_compact(d_merge_table, table_shift, table_mask,
+                          sh_tk[i], sh_tk[i + 1], rk, nt);
+      sh_rk[i] = rk;
+      sh_nt[i] = nt;
+    } else {
+      sh_rk[i] = NO_MERGE16;
+      sh_nt[i] = 0u;
+    }
+  }
+  sh_dirty[tid] = 1u;
+  __syncthreads();
+
+  int my_min = static_cast<int>(NO_MERGE16);
+
+  while (true) {
+    if (sh_dirty[tid]) {
+      int m = static_cast<int>(NO_MERGE16);
+      #pragma unroll
+      for (int j = 0; j < IPT; ++j) {
+        const int idx = base_idx + j;
+        if (idx < n && sh_nx[idx] != DEAD16) {
+          const int r = static_cast<int>(sh_rk[idx]);
+          if (r < m) m = r;
+        }
+      }
+      my_min        = m;
+      sh_dirty[tid] = 0u;
+    }
+
+    const int R = block_min_reduce(my_min, sh_warp_min);
+    if (R >= static_cast<int>(NO_MERGE16)) break;
+
+    const std::uint16_t R16 = static_cast<std::uint16_t>(R);
+    const bool is_sym = ((__ldg(&d_sym_bits[R >> 5]) >> (R & 31)) & 1u) != 0u;
+
+    if (!is_sym) {
+      #pragma unroll
+      for (int j = 0; j < IPT; ++j) {
+        const int p = base_idx + j;
+        if (p < n && sh_nx[p] >= 0 && sh_rk[p] == R16) {
+          sh_flags[p] |= 1u;
+        }
+      }
+    } else {
+      std::uint32_t elems[IPT];
+      std::uint32_t prefs[IPT];
+      #pragma unroll
+      for (int j = 0; j < IPT; ++j) {
+        const int p = base_idx + j;
+        if (p >= n || sh_nx[p] == DEAD16) {
+          elems[j] = 0u;
+        } else if (sh_nx[p] >= 0 && sh_rk[p] == R16) {
+          elems[j] = 1u;
+        } else {
+          elems[j] = 2u;
+        }
+      }
+      BlockScanU32(scan_storage).ExclusiveScan(elems, prefs, 0u, SegParityOp());
+      #pragma unroll
+      for (int j = 0; j < IPT; ++j) {
+        const int p = base_idx + j;
+        if (elems[j] == 1u && ((prefs[j] & 1u) == 0u)) {
+          sh_flags[p] |= 1u;
+        }
+      }
+    }
+    __syncthreads();
+
+    int q_saved[IPT];
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      const int p = base_idx + j;
+      if (p < n && (sh_flags[p] & 1u)) {
+        const int q = static_cast<int>(sh_nx[p]);
+        q_saved[j]  = q;
+        const std::int16_t ool = sh_nx[q];
+        sh_tk[p]    = sh_nt[p];
+        sh_flags[p] = static_cast<std::uint8_t>((sh_flags[p] & 1u) | (sh_flags[q] & 2u));
+        sh_nx[p]    = ool;
+        sh_nx[q]    = DEAD16;
+        sh_rk[q]    = NO_MERGE16;
+        if (ool != NIL16) sh_pv[ool] = static_cast<std::int16_t>(p);
+        sh_dirty[tid]             = 1u;
+        sh_dirty[q >> IPT_SHIFT]  = 1u;
       } else {
-        atomicExch(ovf, 1);
+        q_saved[j] = -1;
       }
-    }
-  }
-  __syncthreads();
-
-  if (*ovf) {
-    if (tid == 0) d_out_lengths[seq_id] = -2;  // signal pool overflow
-    return;
-  }
-
-  __shared__ int sh_cur_rank;
-  __shared__ int sh_n_candidates;
-  __shared__ int sh_n_selected;
-  __shared__ int sh_red[DNATOK_BLOCK_SIZE];
-
-  // sh_min_insert tracks the lowest rank that step 3e inserts into in
-  // the *current* iteration. It bounds the cur_rank scan in step 3f:
-  //   * The new lowest non-empty bucket is in [R+1, sh_min_insert].
-  //   * We scan only that range (bounded above by sh_min_insert) and
-  //     combine with sh_min_insert itself if it's < num_merges.
-  // This avoids the full O(num_merges) scan that dominates on tokenisers
-  // with large vocabularies (GENA-LM: 32k merges).
-  __shared__ int sh_min_insert;
-
-  // CUB BlockMergeSort temp storage. The sort and the rank-min reduction
-  // are never live simultaneously (sort runs strictly between drain and
-  // the next reduction), so the compiler is free to overlap their
-  // shared-memory regions.
-  using BlockMergeSortT = cub::BlockMergeSort<int, DNATOK_BLOCK_SIZE,
-                                              DNATOK_BPE_ITEMS_PER_THREAD>;
-  __shared__ typename BlockMergeSortT::TempStorage sort_storage;
-
-  // Initial advance to lowest non-empty bucket — scan the bits array
-  // instead of bh directly. Each thread looks at its share of words,
-  // contributes the lowest rank it finds.
-  {
-    int local_min = num_merges;
-    for (int w = tid; w < bits_words; w += nthr) {
-      unsigned int bw = bits[w];
-      if (bw != 0u) {
-        int candidate = w * 32 + __ffs(bw) - 1;
-        if (candidate < local_min) local_min = candidate;
-      }
-    }
-    int result = block_min_reduce(local_min, sh_red);
-    if (tid == 0) sh_cur_rank = (result < num_merges) ? result : num_merges;
-    __syncthreads();
-  }
-
-  // Shared state for the speculative multi-rank inner loop.
-  __shared__ int sh_n_selected_total;
-  __shared__ int sh_min_future_rank;
-
-  while (sh_cur_rank < num_merges) {
-    int R = sh_cur_rank;
-
-    // Outer-iter reset: clear the excluded bit-array; reset trackers.
-    for (int w = tid; w < excl_words; w += nthr) excl[w] = 0u;
-    if (tid == 0) {
-      sh_min_insert        = num_merges;
-      sh_min_future_rank   = num_merges;
-      sh_n_selected_total  = 0;
     }
     __syncthreads();
 
-    // -----------------------------------------------------------------
-    // SPECULATIVE MULTI-RANK INNER DRAIN
-    // -----------------------------------------------------------------
-    // HF Algorithm-1 processes ranks strictly one at a time. We extend
-    // it: within ONE outer iter we drain buckets in ascending-rank
-    // order until firing one more rank would violate HF's order.
-    //
-    // Safety gate: after selecting a candidate p at rank R, we look up
-    // the rank of the two new pairs its merge will create — at prv[p]
-    // and at p (post-merge). atomicMin those ranks into
-    // sh_min_future_rank. As long as the next bucket rank R' satisfies
-    // R' ≤ sh_min_future_rank, firing R' in the same iter preserves HF
-    // schedule: any deferred lower-rank merge will only ever appear at
-    // a rank ≥ R', so HF would not have done it before R'.
-    //
-    // Per-position exclusion (excl bit-array) records the immediate
-    // DLL neighbours of speculatively-selected positions — they share
-    // an operand position and cannot be selected in the same iter.
-    int R_inner = R;
-    while (R_inner < num_merges && R_inner <= sh_min_future_rank) {
-      // Advance R_inner to the next non-empty bucket within the gate.
-      if (tid == 0) {
-        int r = R_inner;
-        while (r < num_merges && bh[r] == NIL_POS) ++r;
-        sh_n_candidates = r;  // borrow as broadcast slot
-      }
-      __syncthreads();
-      R_inner = sh_n_candidates;
-      if (R_inner >= num_merges || R_inner > sh_min_future_rank) break;
-
-      // Step 3a: drain bucket R_inner into sc[base..base+n_raw), where
-      // base = sh_n_selected_total (= end of the accumulated selected
-      // list). Single-thread linked-list walk + parallel validation.
-      if (tid == 0) {
-        int slot = bh[R_inner];
-        bh[R_inner] = NIL_POS;
-        bits[R_inner >> 5] &= ~(1u << (R_inner & 31));
-        int base = sh_n_selected_total;
-        int cnt = 0;
-        while (slot != NIL_POS && (base + cnt) < entry_pool_size) {
-          sc[base + cnt++] = ep[slot];
-          slot = en[slot];
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      if (q_saved[j] >= 0) {
+        const int p    = base_idx + j;
+        const int r_nb = static_cast<int>(sh_nx[p]);
+        if (r_nb >= 0 && ((sh_flags[p] & 2u) == 0u)) {
+          std::uint16_t rk, nt;
+          lookup_pair_compact(d_merge_table, table_shift, table_mask,
+                              sh_tk[p], sh_tk[r_nb], rk, nt);
+          sh_rk[p] = rk;
+          sh_nt[p] = nt;
+        } else {
+          sh_rk[p] = NO_MERGE16;
         }
-        if (slot != NIL_POS) atomicExch(ovf, 1);
-        sh_n_candidates = cnt;
-      }
-      __syncthreads();
-      if (*ovf) {
-        if (tid == 0) d_out_lengths[seq_id] = -2;
-        return;
-      }
-      int n_raw = sh_n_candidates;
-      int base  = sh_n_selected_total;
-
-      // Parallel validate: mark each candidate -1 if its current pair
-      // doesn't have rank R_inner, OR if the position is in the
-      // excluded bit-array.
-      for (int i = tid; i < n_raw; i += nthr) {
-        int idx = base + i;
-        int p = sc[idx];
-        bool valid = false;
-        if ((excl[p >> 5] & (1u << (p & 31))) == 0 && nx[p] != DEAD_POS) {
-          int nb = nx[p];
-          if (nb != NIL_POS && nb != DEAD_POS) {
-            PairKey k = pack_pair(tk[p], tk[nb]);
-            auto it = map_ref.find(k);
-            if (it != map_ref.end() &&
-                static_cast<int>(unpack_val((*it).second).rank) == R_inner) {
-              valid = true;
-            }
-          }
-        }
-        if (!valid) sc[idx] = -1;
-      }
-      __syncthreads();
-
-      // Step 3b: sort sc[base..base+n_raw) by value. Same dual-mode
-      // strategy as before — CUB BlockMergeSort above the threshold,
-      // single-thread insertion sort below or above SORT_CAP.
-      {
-        constexpr int IPT         = DNATOK_BPE_ITEMS_PER_THREAD;
-        constexpr int SORT_CAP    = IPT * DNATOK_BLOCK_SIZE;
-        constexpr int SORT_THRESH = 96;
-        if (n_raw >= SORT_THRESH && n_raw <= SORT_CAP) {
-          int my_items[IPT];
-          #pragma unroll
-          for (int j = 0; j < IPT; ++j) {
-            int idx = tid + j * DNATOK_BLOCK_SIZE;
-            my_items[j] = (idx < n_raw) ? sc[base + idx] : 0x7FFFFFFF;
-          }
-          __syncthreads();
-          BlockMergeSortT(sort_storage).Sort(
-              my_items,
-              [] __device__ (int a, int b) { return a < b; });
-          __syncthreads();
-          #pragma unroll
-          for (int j = 0; j < IPT; ++j) {
-            int dst = tid * IPT + j;
-            if (dst < n_raw) sc[base + dst] = my_items[j];
-          }
-          __syncthreads();
-        } else if (n_raw >= 2) {
-          if (tid == 0) {
-            for (int i = 1; i < n_raw; ++i) {
-              int v = sc[base + i]; int j = i - 1;
-              while (j >= 0 && sc[base + j] > v) {
-                sc[base + j + 1] = sc[base + j]; --j;
-              }
-              sc[base + j + 1] = v;
-            }
-          }
-          __syncthreads();
-        }
-      }
-
-      // Step 3c: filter — single-pass walk over sorted sc[base..base+n_raw).
-      // Skip -1 sentinels and duplicates; skip if the position is now
-      // in excl (set by a prior selection earlier in this iter); else
-      // select it, write to sc[write..], mark its neighbours excluded.
-      if (tid == 0) {
-        int write_idx = base;
-        int prev_p = NIL_POS;
-        for (int i = base; i < base + n_raw; ++i) {
-          int p = sc[i];
-          if (p < 0) continue;
-          if (p == prev_p) continue;
-          prev_p = p;
-          if ((excl[p >> 5] & (1u << (p & 31))) != 0) continue;
-          sc[write_idx++] = p;
-          int q;
-          if ((q = nx[p]) != NIL_POS && q != DEAD_POS)
-            excl[q >> 5] |= 1u << (q & 31);
-          if ((q = pv[p]) != NIL_POS && q != DEAD_POS)
-            excl[q >> 5] |= 1u << (q & 31);
-        }
-        sh_n_selected_total = write_idx;
-      }
-      __syncthreads();
-      int n_new = sh_n_selected_total - base;
-
-      // Step 3c-LOOK-AHEAD: for each survivor, simulate the merge and
-      // look up the rank of the two new neighbour pairs. atomicMin the
-      // smallest into sh_min_future_rank. If that value drops below
-      // R_inner+1 we'll stop draining at the next loop check.
-      for (int i = tid; i < n_new; i += nthr) {
-        int p = sc[base + i];
-        int old_next = nx[p];
-        PairKey k = pack_pair(tk[p], tk[old_next]);
-        auto it = map_ref.find(k);
-        // Validated above; merge result is guaranteed to exist.
-        int new_tok = unpack_val((*it).second).new_token;
-        int ool = nx[old_next];
-        if (ool != NIL_POS && ool != DEAD_POS) {
-          PairKey kr = pack_pair(new_tok, tk[ool]);
-          auto itr = map_ref.find(kr);
-          if (itr != map_ref.end()) {
-            int r = static_cast<int>(unpack_val((*itr).second).rank);
-            atomicMin(&sh_min_future_rank, r);
-          }
-        }
-        int left = pv[p];
-        if (left != NIL_POS && left != DEAD_POS) {
-          PairKey kl = pack_pair(tk[left], new_tok);
-          auto itl = map_ref.find(kl);
-          if (itl != map_ref.end()) {
-            int r = static_cast<int>(unpack_val((*itl).second).rank);
-            atomicMin(&sh_min_future_rank, r);
-          }
-        }
-      }
-      __syncthreads();
-
-      R_inner += 1;
-    } // end speculative inner loop
-
-    int n_sel = sh_n_selected_total;
-    if (n_sel == 0) {
-      // No merges this outer iter — scan bits for the next non-empty
-      // bucket from R+1 onward and advance.
-      int start_word = (R + 1) >> 5;
-      int start_bit  = (R + 1) & 31;
-      int local_min  = num_merges;
-      if (tid == 0 && start_word < bits_words) {
-        unsigned int bw = bits[start_word];
-        if (start_bit > 0) bw &= ~((1u << start_bit) - 1u);
-        if (bw != 0u) {
-          int candidate = start_word * 32 + __ffs(bw) - 1;
-          if (candidate < local_min) local_min = candidate;
-        }
-      }
-      for (int w = start_word + 1 + tid; w < bits_words; w += nthr) {
-        unsigned int bw = bits[w];
-        if (bw != 0u) {
-          int candidate = w * 32 + __ffs(bw) - 1;
-          if (candidate < local_min) local_min = candidate;
-        }
-      }
-      int result = block_min_reduce(local_min, sh_red);
-      if (tid == 0) sh_cur_rank = (result < num_merges) ? result : num_merges;
-      __syncthreads();
-      continue;
-    }
-
-    // Step 3d: apply merges in two passes.
-    //   Pass 1: tokens, nxt, mark right-operand DEAD.
-    //   Pass 2: prv pointers for new right neighbors.
-    for (int i = tid; i < n_sel; i += nthr) {
-      int p = sc[i];
-      int old_next = nx[p];
-      PairKey k = pack_pair(tk[p], tk[old_next]);
-      auto it = map_ref.find(k);
-      int new_tok = unpack_val((*it).second).new_token;
-      int ool = nx[old_next];
-
-      tk[p] = new_tok;
-      nx[p] = ool;
-      nx[old_next] = DEAD_POS;
-      // Pass 2 (prv update) is fused here. Different selected positions
-      // write to disjoint addresses: thread for p writes prv[ool] where
-      // ool = nx[nx[p]] is two positions to the right of p (in the
-      // pre-merge DLL). Non-overlap filter guarantees no two selected
-      // positions are DLL-adjacent, so their ool values are also
-      // disjoint. Saves one __syncthreads per outer-loop iteration.
-      if (ool != NIL_POS) pv[ool] = p;
-    }
-    __syncthreads();
-
-    // Step 3e: insert new bucket entries (parallel).
-    //   For each selected p: left pair (pv[p]) and right pair (p).
-    //   Each insert allocates a fresh entry slot — no per-position
-    //   uniqueness constraint, so always-correct even for stale entries.
-    //   Each insert also atomicMin's its rank into sh_min_insert so step
-    //   3f can bound its scan range.
-    for (int i = tid; i < n_sel; i += nthr) {
-      int p = sc[i];
-
-      // Left pair: rooted at pv[p].
-      int left = pv[p];
-      if (left >= 0) {
-        int lnb = nx[left];
-        if (lnb != NIL_POS && lnb != DEAD_POS) {
-          PairKey k = pack_pair(tk[left], tk[lnb]);
-          auto it = map_ref.find(k);
-          if (it != map_ref.end()) {
-            int r = static_cast<int>(unpack_val((*it).second).rank);
-            int slot = atomicAdd(ec, 1);
-            if (slot < entry_pool_size) {
-              ep[slot] = left;
-              int old_head;
-              do {
-                old_head = bh[r];
-                en[slot] = old_head;
-              } while (atomicCAS(&bh[r], old_head, slot) != old_head);
-              atomicOr(&bits[r >> 5], 1u << (r & 31));
-              atomicMin(&sh_min_insert, r);
-            } else {
-              atomicExch(ovf, 1);
-            }
-          }
-        }
-      }
-
-      // Right pair: rooted at p.
-      int right = nx[p];
-      if (right >= 0 && right != DEAD_POS) {
-        PairKey k = pack_pair(tk[p], tk[right]);
-        auto it = map_ref.find(k);
-        if (it != map_ref.end()) {
-          int r = static_cast<int>(unpack_val((*it).second).rank);
-          int slot = atomicAdd(ec, 1);
-          if (slot < entry_pool_size) {
-            ep[slot] = p;
-            int old_head;
-            do {
-              old_head = bh[r];
-              en[slot] = old_head;
-            } while (atomicCAS(&bh[r], old_head, slot) != old_head);
-            atomicOr(&bits[r >> 5], 1u << (r & 31));
-            atomicMin(&sh_min_insert, r);
+        const int l_nb = static_cast<int>(sh_pv[p]);
+        if (l_nb >= 0 && ((sh_flags[l_nb] & 1u) == 0u)) {
+          if ((sh_flags[l_nb] & 2u) == 0u) {
+            std::uint16_t rk, nt;
+            lookup_pair_compact(d_merge_table, table_shift, table_mask,
+                                sh_tk[l_nb], sh_tk[p], rk, nt);
+            sh_rk[l_nb] = rk;
+            sh_nt[l_nb] = nt;
           } else {
-            atomicExch(ovf, 1);
+            sh_rk[l_nb] = NO_MERGE16;
           }
+          sh_dirty[l_nb >> IPT_SHIFT] = 1u;
         }
       }
     }
     __syncthreads();
 
-    if (*ovf) {
-      if (tid == 0) d_out_lengths[seq_id] = -2;
-      return;
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      if (q_saved[j] >= 0) sh_flags[base_idx + j] &= ~1u;
     }
-
-    // Step 3f: advance cur_rank via the bits summary.
-    //
-    // sh_min_insert is the lowest rank inserted this iter (num_merges if
-    // no inserts). It tightens the upper bound on the scan range:
-    //   - If sh_min_insert < num_merges, the actual min is in
-    //     [R+1, sh_min_insert] — we scan the bits words covering
-    //     [R+1, sh_min_insert) and combine with sh_min_insert itself.
-    //   - Otherwise the scan covers [R+1, num_merges) over the bits.
-    //
-    // Word-level scanning means we look at num_merges/32 words instead of
-    // num_merges entries — a 32× reduction in memory traffic, decisive
-    // for tokenisers with large vocabularies (GENA-LM: 32k merges →
-    // 1024 words).
-    int K = sh_min_insert;
-    int start_word = (R + 1) >> 5;
-    int start_bit  = (R + 1) & 31;
-    int end_word   = (K < num_merges) ? (K + 31) >> 5 : bits_words;
-    if (end_word > bits_words) end_word = bits_words;
-    int local_min = (K < num_merges) ? K : num_merges;
-
-    // Boundary word handled by tid 0 (mask off bits < start_bit).
-    if (tid == 0 && start_word < end_word) {
-      unsigned int bw = bits[start_word];
-      if (start_bit > 0) bw &= ~((1u << start_bit) - 1u);
-      if (bw != 0u) {
-        int candidate = start_word * 32 + __ffs(bw) - 1;
-        if (candidate < local_min) local_min = candidate;
-      }
-    }
-    // Subsequent words spread across all threads.
-    for (int w = start_word + 1 + tid; w < end_word; w += nthr) {
-      unsigned int bw = bits[w];
-      if (bw != 0u) {
-        int candidate = w * 32 + __ffs(bw) - 1;
-        if (candidate < local_min) local_min = candidate;
-      }
-    }
-    int result = block_min_reduce(local_min, sh_red);
-    if (tid == 0) sh_cur_rank = (result < num_merges) ? result : num_merges;
     __syncthreads();
   }
 
-  // Step 4: walk DLL to produce output sequence.
-  if (tid == 0) {
-    int head = 0;
-    while (head < n && nx[head] == DEAD_POS) ++head;
-    if (head >= n) { d_out_lengths[seq_id] = 0; return; }
-    int p = head;
-    int cnt = 0;
-    while (p != NIL_POS) {
-      d_tokens[static_cast<std::size_t>(seq_id) * T_max + cnt] = tk[p];
-      ++cnt;
-      p = nx[p];
+  std::uint32_t alive[IPT];
+  std::uint32_t out_off[IPT];
+  #pragma unroll
+  for (int j = 0; j < IPT; ++j) {
+    const int i = base_idx + j;
+    alive[j] = (i < n && sh_nx[i] != DEAD16) ? 1u : 0u;
+  }
+  std::uint32_t total_out = 0u;
+  BlockScanU32(scan_storage).ExclusiveSum(alive, out_off, total_out);
+
+  #pragma unroll
+  for (int j = 0; j < IPT; ++j) {
+    if (alive[j]) {
+      row_out[out_off[j]] = static_cast<std::int32_t>(sh_tk[base_idx + j]);
     }
-    d_out_lengths[seq_id] = cnt;
+  }
+  if (zero_tail) {
+    for (int col = static_cast<int>(total_out) + tid; col < out_stride;
+         col += DNATOK_BLOCK_SIZE) {
+      row_out[col] = 0;
+    }
+  }
+  if (tid == 0) {
+    const int tot_i = static_cast<int>(total_out);
+    d_out_lengths[seq_id] = tot_i;
+    if (d_batch_max_len != nullptr) {
+      atomicMax(d_batch_max_len, tot_i);
+    }
   }
 }
 
-// --------------------------------------------------------------------------
-// Host-side helpers — build vocab + merge table from a merges.txt file
-// --------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Device-side Substring Exact BPE Solver (shared by Global Fallback & On-Device Phase-2 Gap Fix)
+// ---------------------------------------------------------------------------
+
+__device__ int solve_bpe_interval_global_device(
+    const MergeSlot128* __restrict__ d_wide_table,
+    std::uint32_t                    table_shift,
+    std::uint32_t                    table_mask,
+    const std::uint32_t* __restrict__ d_sym_bits,
+    const std::uint8_t* __restrict__ seq_bytes,
+    int                              n,
+    const std::int32_t* __restrict__ d_byte_to_id32,
+    bool                             has_barriers,
+    bool                             force_last_no_barrier,
+    std::int32_t* __restrict__       tk,
+    std::int32_t* __restrict__       nx,
+    std::int32_t* __restrict__       pv,
+    std::uint32_t* __restrict__      rk,
+    std::int32_t* __restrict__       nt,
+    std::uint8_t* __restrict__       fired_br,  // low bit: fired, bit 1: barrier_r
+    std::int32_t* __restrict__       dst_out,
+    int*                             sh_warp_min,
+    std::uint32_t&                   sh_seg_carry,
+    std::uint32_t&                   sh_out_carry,
+    cub::BlockScan<std::uint32_t, DNATOK_BLOCK_SIZE>::TempStorage& scan_storage) {
+  using BlockScanU32 = cub::BlockScan<std::uint32_t, DNATOK_BLOCK_SIZE>;
+  const int tid = threadIdx.x;
+  if (n <= 0) return 0;
+
+  for (int i = tid; i < n; i += DNATOK_BLOCK_SIZE) {
+    const std::uint8_t raw = seq_bytes[i];
+    const std::uint8_t ch  = has_barriers ? (raw & 0x7Fu) : raw;
+    std::uint8_t brv = (has_barriers && !(force_last_no_barrier && i == n - 1))
+                           ? ((raw >> 7) & 1u)
+                           : 0u;
+    tk[i]       = d_byte_to_id32[ch];
+    nx[i]       = (i < n - 1) ? (i + 1) : NIL32;
+    pv[i]       = (i > 0)     ? (i - 1) : NIL32;
+    fired_br[i] = static_cast<std::uint8_t>(brv << 1);
+  }
+  __syncthreads();
+
+  for (int i = tid; i < n; i += DNATOK_BLOCK_SIZE) {
+    if (i < n - 1 && ((fired_br[i] & 2u) == 0u)) {
+      std::uint32_t r;
+      std::int32_t  new_t;
+      lookup_pair_wide(d_wide_table, table_shift, table_mask,
+                       tk[i], tk[i + 1], r, new_t);
+      rk[i] = r;
+      nt[i] = new_t;
+    } else {
+      rk[i] = NO_MERGE32;
+      nt[i] = 0;
+    }
+  }
+  __syncthreads();
+
+  while (true) {
+    int local_min = static_cast<int>(NO_MERGE32);
+    for (int i = tid; i < n; i += DNATOK_BLOCK_SIZE) {
+      if (nx[i] != DEAD32 && rk[i] != NO_MERGE32) {
+        const int r = static_cast<int>(rk[i]);
+        if (r < local_min) local_min = r;
+      }
+    }
+    const int R = block_min_reduce(local_min, sh_warp_min);
+    if (R >= static_cast<int>(NO_MERGE32)) break;
+
+    const std::uint32_t R32 = static_cast<std::uint32_t>(R);
+    const bool is_sym = ((__ldg(&d_sym_bits[R >> 5]) >> (R & 31)) & 1u) != 0u;
+
+    if (!is_sym) {
+      for (int p = tid; p < n; p += DNATOK_BLOCK_SIZE) {
+        if (nx[p] >= 0 && rk[p] == R32) fired_br[p] |= 1u;
+      }
+    } else {
+      if (tid == 0) sh_seg_carry = 0u;
+      __syncthreads();
+      SegParityOp op;
+      for (int base = 0; base < n; base += DNATOK_BLOCK_SIZE) {
+        const int p = base + tid;
+        std::uint32_t elem = 0u;
+        if (p < n && nx[p] != DEAD32) {
+          elem = (nx[p] >= 0 && rk[p] == R32) ? 1u : 2u;
+        }
+        std::uint32_t pref = 0u;
+        std::uint32_t agg  = 0u;
+        BlockScanU32(scan_storage).ExclusiveScan(elem, pref, 0u, op, agg);
+        const std::uint32_t full_pref = op(sh_seg_carry, pref);
+        if (elem == 1u && ((full_pref & 1u) == 0u)) {
+          fired_br[p] |= 1u;
+        }
+        __syncthreads();
+        if (tid == 0) sh_seg_carry = op(sh_seg_carry, agg);
+        __syncthreads();
+      }
+    }
+    __syncthreads();
+
+    for (int p = tid; p < n; p += DNATOK_BLOCK_SIZE) {
+      if (fired_br[p] & 1u) {
+        const int q   = nx[p];
+        const int ool = nx[q];
+        tk[p]       = nt[p];
+        fired_br[p] = static_cast<std::uint8_t>((fired_br[p] & 1u) | (fired_br[q] & 2u));
+        nx[p]       = ool;
+        nx[q]       = DEAD32;
+        rk[q]       = NO_MERGE32;
+        if (ool != NIL32) pv[ool] = p;
+      }
+    }
+    __syncthreads();
+
+    for (int p = tid; p < n; p += DNATOK_BLOCK_SIZE) {
+      if (fired_br[p] & 1u) {
+        const int r_nb = nx[p];
+        if (r_nb >= 0 && ((fired_br[p] & 2u) == 0u)) {
+          std::uint32_t r;
+          std::int32_t  new_t;
+          lookup_pair_wide(d_wide_table, table_shift, table_mask,
+                           tk[p], tk[r_nb], r, new_t);
+          rk[p] = r;
+          nt[p] = new_t;
+        } else {
+          rk[p] = NO_MERGE32;
+        }
+        const int l_nb = pv[p];
+        if (l_nb >= 0 && ((fired_br[l_nb] & 1u) == 0u)) {
+          if ((fired_br[l_nb] & 2u) == 0u) {
+            std::uint32_t r;
+            std::int32_t  new_t;
+            lookup_pair_wide(d_wide_table, table_shift, table_mask,
+                             tk[l_nb], tk[p], r, new_t);
+            rk[l_nb] = r;
+            nt[l_nb] = new_t;
+          } else {
+            rk[l_nb] = NO_MERGE32;
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    for (int p = tid; p < n; p += DNATOK_BLOCK_SIZE) {
+      if (fired_br[p] & 1u) fired_br[p] &= ~1u;
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) sh_out_carry = 0u;
+  __syncthreads();
+  for (int base = 0; base < n; base += DNATOK_BLOCK_SIZE) {
+    const int i = base + tid;
+    const std::uint32_t alive = (i < n && nx[i] != DEAD32) ? 1u : 0u;
+    std::uint32_t off_local   = 0u;
+    std::uint32_t tile_agg    = 0u;
+    BlockScanU32(scan_storage).ExclusiveSum(alive, off_local, tile_agg);
+    if (alive) {
+      dst_out[sh_out_carry + off_local] = tk[i];
+    }
+    __syncthreads();
+    if (tid == 0) sh_out_carry += tile_agg;
+    __syncthreads();
+  }
+  return static_cast<int>(sh_out_carry);
+}
+
+// Fast GPU seam check + zero-gap stitch kernel (1 CTA of 256 threads per sequence)
+__global__ void bpe_halo_stitch_fast_kernel(
+    const std::int64_t* __restrict__ d_byte_offsets,
+    const std::int32_t* __restrict__ d_seq_chunk_start,
+    const std::int32_t* __restrict__ d_seq_chunk_count,
+    const std::int32_t* __restrict__ d_chunk_sb,
+    const std::int32_t* __restrict__ d_chunk_eb,
+    const std::int32_t* __restrict__ d_chunk_toks,
+    const std::int32_t* __restrict__ d_chunk_counts,
+    std::int32_t                     chunk_stride,
+    std::int32_t* __restrict__       d_out_tokens,
+    std::int32_t* __restrict__       d_out_lengths,
+    std::int32_t                     out_stride,
+    std::int32_t* __restrict__       d_gap_seq_count,
+    std::int32_t* __restrict__       d_batch_max_len,
+    bool                             zero_tail) {
+  const int seq_id = blockIdx.x;
+  const int tid    = threadIdx.x;
+  const int L = static_cast<int>(d_byte_offsets[seq_id + 1] - d_byte_offsets[seq_id]);
+  std::int32_t* row_out =
+      d_out_tokens + static_cast<std::size_t>(seq_id) * out_stride;
+
+  if (L <= 0) {
+    if (zero_tail) {
+      for (int c = tid; c < out_stride; c += blockDim.x) row_out[c] = 0;
+    }
+    if (tid == 0) d_out_lengths[seq_id] = 0;
+    return;
+  }
+
+  constexpr int MAX_SH_SEGS = 256;
+  __shared__ int sh_failed;
+  __shared__ int sh_total_len;
+  __shared__ int sh_n_segs;
+  __shared__ int sh_seg_cid[MAX_SH_SEGS];
+  __shared__ int sh_seg_lo[MAX_SH_SEGS];
+  __shared__ int sh_seg_take[MAX_SH_SEGS];
+  __shared__ int sh_seg_off[MAX_SH_SEGS];
+
+  if (tid == 0) {
+    const int c_start = d_seq_chunk_start[seq_id];
+    const int c_num   = d_seq_chunk_count[seq_id];
+    int cur_pos = 0;
+    int out_idx = 0;
+    int n_segs  = 0;
+    bool gap    = false;
+
+    for (int m = 0; m < c_num; ++m) {
+      const int cid = c_start + m;
+      const int cnt = d_chunk_counts[cid];
+      if (cnt <= 0) continue;
+      const std::size_t base = static_cast<std::size_t>(cid) * chunk_stride;
+      if (d_chunk_sb[base] > cur_pos) {
+        gap = true;
+        break;
+      }
+      int lo = 0, hi = cnt;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (d_chunk_sb[base + mid] < cur_pos) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo < cnt) {
+        if (d_chunk_sb[base + lo] != cur_pos) {
+          gap = true;
+          break;
+        }
+        const int take = cnt - lo;
+        if (n_segs < MAX_SH_SEGS) {
+          sh_seg_cid[n_segs]  = cid;
+          sh_seg_lo[n_segs]   = lo;
+          sh_seg_take[n_segs] = take;
+          sh_seg_off[n_segs]  = out_idx;
+          ++n_segs;
+        } else {
+          for (int k = lo; k < cnt; ++k) {
+            row_out[out_idx + (k - lo)] = d_chunk_toks[base + k];
+          }
+        }
+        out_idx += take;
+        cur_pos = d_chunk_eb[base + cnt - 1];
+      }
+    }
+    if (cur_pos != L) gap = true;
+
+    if (gap) {
+      sh_failed = 1;
+      sh_n_segs = 0;
+      d_out_lengths[seq_id] = -3;
+      atomicAdd(d_gap_seq_count, 1);
+    } else {
+      sh_failed    = 0;
+      sh_n_segs    = n_segs;
+      sh_total_len = out_idx;
+      d_out_lengths[seq_id] = out_idx;
+      if (d_batch_max_len != nullptr) {
+        atomicMax(d_batch_max_len, out_idx);
+      }
+    }
+  }
+  __syncthreads();
+
+  if (!sh_failed) {
+    for (int s = 0; s < sh_n_segs; ++s) {
+      const std::size_t base = static_cast<std::size_t>(sh_seg_cid[s]) * chunk_stride;
+      const int lo   = sh_seg_lo[s];
+      const int take = sh_seg_take[s];
+      const int off  = sh_seg_off[s];
+      for (int j = tid; j < take; j += blockDim.x) {
+        row_out[off + j] = d_chunk_toks[base + lo + j];
+      }
+    }
+    if (zero_tail) {
+      for (int col = sh_total_len + tid; col < out_stride; col += blockDim.x) {
+        row_out[col] = 0;
+      }
+    }
+  }
+}
+
+// Unconditional Zero-Host-Sync On-Device Phase-2 Gap Re-Solver!
+// Exits on line 1 in ~1.5 us when *d_gap_seq_count == 0 (99.99%+ of batches).
+// When an extreme >2H homopolymer/cascade leaves an uncovered seam interval,
+// automatically merges adjacent uncovered intervals and solves each isolated
+// gap exactly on GPU in the global DLL workspace without CPU round-trips!
+__global__ void bpe_phase2_reconcile_device_kernel(
+    const std::int32_t* __restrict__ d_gap_seq_count,
+    const MergeSlot128* __restrict__ d_wide_table,
+    std::uint32_t                    table_shift,
+    std::uint32_t                    table_mask,
+    const std::uint32_t* __restrict__ d_sym_bits,
+    const std::uint8_t* __restrict__ d_bytes,
+    const std::int64_t* __restrict__ d_byte_offsets,
+    const std::int32_t* __restrict__ d_byte_to_id32,
+    bool                             has_barriers,
+    const std::int32_t* __restrict__ d_seq_chunk_start,
+    const std::int32_t* __restrict__ d_seq_chunk_count,
+    const std::int32_t* __restrict__ d_chunk_sb,
+    const std::int32_t* __restrict__ d_chunk_eb,
+    const std::int32_t* __restrict__ d_chunk_toks,
+    const std::int32_t* __restrict__ d_chunk_counts,
+    std::int32_t                     chunk_stride,
+    std::int32_t* __restrict__       d_tk_ws,
+    std::int32_t* __restrict__       d_nx_ws,
+    std::int32_t* __restrict__       d_pv_ws,
+    std::uint32_t* __restrict__      d_rk_ws,
+    std::int32_t* __restrict__       d_nt_ws,
+    std::uint8_t* __restrict__       d_fired_ws,
+    std::int32_t                     ws_stride,
+    std::int32_t* __restrict__       d_out_tokens,
+    std::int32_t* __restrict__       d_out_lengths,
+    std::int32_t                     out_stride,
+    std::int32_t* __restrict__       d_batch_max_len,
+    bool                             zero_tail) {
+  if (*d_gap_seq_count == 0) return;
+  const int seq_id = blockIdx.x;
+  if (d_out_lengths[seq_id] != -3) return;
+
+  using BlockScanU32 = cub::BlockScan<std::uint32_t, DNATOK_BLOCK_SIZE>;
+  __shared__ typename BlockScanU32::TempStorage scan_storage;
+  __shared__ int sh_warp_min[DNATOK_BLOCK_SIZE >> 5];
+  __shared__ std::uint32_t sh_seg_carry;
+  __shared__ std::uint32_t sh_out_carry;
+  __shared__ int sh_cur_pos;
+  __shared__ int sh_out_pos;
+  __shared__ int sh_lo;
+
+  const int tid = threadIdx.x;
+  const std::int64_t seq_start = d_byte_offsets[seq_id];
+  const int L = static_cast<int>(d_byte_offsets[seq_id + 1] - seq_start);
+  const std::uint8_t* seq_bytes = d_bytes + seq_start;
+  std::int32_t* row_out = d_out_tokens + static_cast<std::size_t>(seq_id) * out_stride;
+
+  const std::size_t off = static_cast<std::size_t>(seq_id) * ws_stride;
+  std::int32_t*  tk    = d_tk_ws + off;
+  std::int32_t*  nx    = d_nx_ws + off;
+  std::int32_t*  pv    = d_pv_ws + off;
+  std::uint32_t* rk    = d_rk_ws + off;
+  std::int32_t*  nt    = d_nt_ws + off;
+  std::uint8_t*  fired = d_fired_ws + off;
+
+  if (tid == 0) {
+    sh_cur_pos = 0;
+    sh_out_pos = 0;
+  }
+  __syncthreads();
+
+  const int c0    = d_seq_chunk_start[seq_id];
+  const int c_num = d_seq_chunk_count[seq_id];
+
+  for (int m = 0; m < c_num; ++m) {
+    const int cid = c0 + m;
+    const int cnt = d_chunk_counts[cid];
+    if (cnt <= 0) continue;
+    const std::size_t base = static_cast<std::size_t>(cid) * chunk_stride;
+
+    // 1. If chunk starts past sh_cur_pos, solve gap [sh_cur_pos, sb[0])
+    int sb0 = d_chunk_sb[base];
+    if (sb0 > sh_cur_pos) {
+      const int g_len = sb0 - sh_cur_pos;
+      const int emitted = solve_bpe_interval_global_device(
+          d_wide_table, table_shift, table_mask, d_sym_bits,
+          seq_bytes + sh_cur_pos, g_len, d_byte_to_id32,
+          has_barriers, /*force_last_no_barrier=*/true,
+          tk, nx, pv, rk, nt, fired, row_out + sh_out_pos,
+          sh_warp_min, sh_seg_carry, sh_out_carry, scan_storage);
+      if (tid == 0) {
+        sh_out_pos += emitted;
+        sh_cur_pos = sb0;
+      }
+      __syncthreads();
+    }
+
+    // 2. Binary search first token in chunk cid with sb >= sh_cur_pos
+    if (tid == 0) {
+      int lo = 0, hi = cnt;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (d_chunk_sb[base + mid] < sh_cur_pos) lo = mid + 1;
+        else hi = mid;
+      }
+      sh_lo = lo;
+    }
+    __syncthreads();
+
+    const int lo = sh_lo;
+    if (lo < cnt) {
+      const int sb_lo = d_chunk_sb[base + lo];
+      if (sb_lo > sh_cur_pos) {
+        const int g_len = sb_lo - sh_cur_pos;
+        const int emitted = solve_bpe_interval_global_device(
+            d_wide_table, table_shift, table_mask, d_sym_bits,
+            seq_bytes + sh_cur_pos, g_len, d_byte_to_id32,
+            has_barriers, /*force_last_no_barrier=*/true,
+            tk, nx, pv, rk, nt, fired, row_out + sh_out_pos,
+            sh_warp_min, sh_seg_carry, sh_out_carry, scan_storage);
+        if (tid == 0) {
+          sh_out_pos += emitted;
+          sh_cur_pos = sb_lo;
+        }
+        __syncthreads();
+      }
+      const int take = cnt - lo;
+      for (int j = tid; j < take; j += DNATOK_BLOCK_SIZE) {
+        row_out[sh_out_pos + j] = d_chunk_toks[base + lo + j];
+      }
+      __syncthreads();
+      if (tid == 0) {
+        sh_out_pos += take;
+        sh_cur_pos = d_chunk_eb[base + cnt - 1];
+      }
+      __syncthreads();
+    }
+  }
+
+  if (sh_cur_pos < L) {
+    const int g_len = L - sh_cur_pos;
+    const int emitted = solve_bpe_interval_global_device(
+        d_wide_table, table_shift, table_mask, d_sym_bits,
+        seq_bytes + sh_cur_pos, g_len, d_byte_to_id32,
+        has_barriers, /*force_last_no_barrier=*/true,
+        tk, nx, pv, rk, nt, fired, row_out + sh_out_pos,
+        sh_warp_min, sh_seg_carry, sh_out_carry, scan_storage);
+    if (tid == 0) {
+      sh_out_pos += emitted;
+      sh_cur_pos = L;
+    }
+    __syncthreads();
+  }
+
+  const int final_len = sh_out_pos;
+  if (zero_tail) {
+    for (int col = final_len + tid; col < out_stride; col += DNATOK_BLOCK_SIZE) {
+      row_out[col] = 0;
+    }
+  }
+  if (tid == 0) {
+    d_out_lengths[seq_id] = final_len;
+    if (d_batch_max_len != nullptr) {
+      atomicMax(d_batch_max_len, final_len);
+    }
+  }
+}
+
+__global__ void bpe_global_v2_kernel(
+    const MergeSlot128* __restrict__ d_wide_table,
+    std::uint32_t                    table_shift,
+    std::uint32_t                    table_mask,
+    const std::uint32_t* __restrict__ d_sym_bits,
+    const std::uint8_t* __restrict__  d_bytes,
+    const std::int64_t* __restrict__  d_byte_offsets,
+    const std::int32_t* __restrict__  d_byte_to_id32,
+    bool                              has_barriers,
+    std::int32_t* __restrict__        d_tk_ws,
+    std::int32_t* __restrict__        d_nx_ws,
+    std::int32_t* __restrict__        d_pv_ws,
+    std::uint32_t* __restrict__       d_rk_ws,
+    std::int32_t* __restrict__        d_nt_ws,
+    std::uint8_t* __restrict__        d_fired_ws,
+    std::int32_t* __restrict__        d_out_tokens,
+    std::int32_t* __restrict__        d_out_lengths,
+    std::int32_t                      ws_stride,
+    std::int32_t                      out_stride,
+    std::int32_t* __restrict__        d_batch_max_len,
+    bool                              zero_tail) {
+  using BlockScanU32 = cub::BlockScan<std::uint32_t, DNATOK_BLOCK_SIZE>;
+  __shared__ typename BlockScanU32::TempStorage scan_storage;
+  __shared__ int sh_warp_min[DNATOK_BLOCK_SIZE >> 5];
+  __shared__ std::uint32_t sh_seg_carry;
+  __shared__ std::uint32_t sh_out_carry;
+
+  const int seq_id = blockIdx.x;
+  const int tid    = threadIdx.x;
+  const std::int64_t byte_start = d_byte_offsets[seq_id];
+  const int n = static_cast<int>(d_byte_offsets[seq_id + 1] - byte_start);
+  std::int32_t* row_out =
+      d_out_tokens + static_cast<std::size_t>(seq_id) * out_stride;
+
+  if (n <= 0) {
+    if (zero_tail) {
+      for (int c = tid; c < out_stride; c += DNATOK_BLOCK_SIZE) row_out[c] = 0;
+    }
+    if (tid == 0) d_out_lengths[seq_id] = 0;
+    return;
+  }
+  if (n > ws_stride) {
+    if (tid == 0) d_out_lengths[seq_id] = -1;
+    return;
+  }
+
+  const std::size_t off = static_cast<std::size_t>(seq_id) * ws_stride;
+  const int total_out = solve_bpe_interval_global_device(
+      d_wide_table, table_shift, table_mask, d_sym_bits,
+      d_bytes + byte_start, n, d_byte_to_id32,
+      has_barriers, /*force_last_no_barrier=*/false,
+      d_tk_ws + off, d_nx_ws + off, d_pv_ws + off,
+      d_rk_ws + off, d_nt_ws + off, d_fired_ws + off,
+      row_out, sh_warp_min, sh_seg_carry, sh_out_carry, scan_storage);
+
+  if (zero_tail) {
+    for (int col = total_out + tid; col < out_stride; col += DNATOK_BLOCK_SIZE) {
+      row_out[col] = 0;
+    }
+  }
+  if (tid == 0) {
+    d_out_lengths[seq_id] = total_out;
+    if (d_batch_max_len != nullptr) {
+      atomicMax(d_batch_max_len, total_out);
+    }
+  }
+}
+
+// Single-kernel Fused Vocabulary Remap + Right/Left Padding + int64 Attention Mask!
+// Replaces 7 separate PyTorch kernels in GPUTokBPEBackend.encode_batch.
+__global__ void bpe_remap_pad_mask_kernel(
+    const std::int32_t* __restrict__ d_raw_tokens,
+    std::int32_t                     raw_stride,
+    const std::int32_t* __restrict__ d_lengths,
+    const std::int64_t* __restrict__ d_remap,
+    std::int64_t                     pad_id,
+    bool                             left_pad,
+    int                              B,
+    int                              out_cols,
+    std::int64_t* __restrict__       d_out_ids,
+    std::int64_t* __restrict__       d_out_mask) {
+  const int b   = blockIdx.y;
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= B || col >= out_cols) return;
+
+  const int len = d_lengths[b];
+  const std::size_t dst_idx = static_cast<std::size_t>(b) * out_cols + col;
+  const std::int32_t* src_row = d_raw_tokens + static_cast<std::size_t>(b) * raw_stride;
+
+  if (!left_pad) {
+    if (col < len) {
+      d_out_ids[dst_idx]  = __ldg(&d_remap[src_row[col]]);
+      d_out_mask[dst_idx] = 1LL;
+    } else {
+      d_out_ids[dst_idx]  = pad_id;
+      d_out_mask[dst_idx] = 0LL;
+    }
+  } else {
+    const int pad_n = out_cols - len;
+    if (col >= pad_n && len > 0) {
+      d_out_ids[dst_idx]  = __ldg(&d_remap[src_row[col - pad_n]]);
+      d_out_mask[dst_idx] = 1LL;
+    } else {
+      d_out_ids[dst_idx]  = pad_id;
+      d_out_mask[dst_idx] = 0LL;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Host-side Vocab & Table Builder
+// ---------------------------------------------------------------------------
+
+struct RuleEntry {
+  std::int32_t  id_a;
+  std::int32_t  id_b;
+  std::int32_t  new_id;
+  std::uint32_t rank;
+};
 
 struct VocabBuild {
   std::unordered_map<std::string, std::int32_t> token_to_id;
   std::vector<std::string>                      id_to_token;
-  std::vector<std::pair<PairKey, PairVal>>      pairs;
+  std::vector<RuleEntry>                        rules;
+  int                                           max_operand_len = 1;
 
   std::int32_t add_token(const std::string& s) {
     auto it = token_to_id.find(s);
@@ -760,296 +1663,1421 @@ struct VocabBuild {
 
 VocabBuild build_vocab_from_merges(const std::string& merges_path) {
   VocabBuild v;
-  // Seed with 256 byte symbols (printable ASCII == identity; we never need
-  // GPT-2's safe-unicode mapping because DNA is pure ASCII).
   for (int b = 0; b < 256; ++b) {
-    v.add_token(std::string(1, static_cast<char>(b)));
+    std::string s;
+    if (b < 0x80) {
+      s.push_back(static_cast<char>(b));
+    } else {
+      s.push_back(static_cast<char>(0xC0 | (b >> 6)));
+      s.push_back(static_cast<char>(0x80 | (b & 0x3F)));
+    }
+    v.add_token(s);
   }
 
   std::ifstream in(merges_path);
   if (!in) throw std::runtime_error("Failed to open merges file: " + merges_path);
 
+  std::unordered_map<std::uint64_t, std::uint32_t> seen_pairs;
   std::string line;
-  // First line is "#version: ..." per GPT-2 merges.txt convention.
-  if (!std::getline(in, line)) throw std::runtime_error("Empty merges file");
-
   std::uint32_t rank = 0;
+  bool first_line = true;
   while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (first_line) {
+      first_line = false;
+      if (line.rfind("#version", 0) == 0) continue;
+    }
     if (line.empty() || line[0] == '#') continue;
-    std::istringstream iss(line);
-    std::string a, b;
-    if (!(iss >> a >> b)) continue;
-    std::int32_t id_a = v.add_token(a);
-    std::int32_t id_b = v.add_token(b);
-    std::string merged = a + b;
-    std::int32_t new_id = v.add_token(merged);
-    PairInfo info{rank, new_id};
-    v.pairs.emplace_back(pack_pair(id_a, id_b), pack_val(info));
+    const std::size_t sp = line.find(' ');
+    if (sp == std::string::npos || sp == 0 || sp + 1 >= line.size()) continue;
+    const std::string a = line.substr(0, sp);
+    const std::string b = line.substr(sp + 1);
+    const std::int32_t id_a   = v.add_token(a);
+    const std::int32_t id_b   = v.add_token(b);
+    const std::string  merged = a + b;
+    const std::int32_t new_id = v.add_token(merged);
+
+    v.max_operand_len = std::max<int>(v.max_operand_len,
+                                      static_cast<int>(std::max(a.size(), b.size())));
+    const std::uint64_t pk =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(id_a)) << 32) |
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(id_b));
+    if (seen_pairs.emplace(pk, rank).second) {
+      v.rules.push_back(RuleEntry{id_a, id_b, new_id, rank});
+    }
     ++rank;
   }
   return v;
 }
 
-// --------------------------------------------------------------------------
-// Public class
-// --------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Mapped / Pinned Host Ring Buffer Slot
+// ---------------------------------------------------------------------------
+
+struct HostArenaSlot {
+  std::uint8_t* h_bytes    = nullptr;
+  std::uint8_t* d_bytes    = nullptr;
+  std::size_t   bytes_cap  = 0;
+
+  std::int64_t* h_offs     = nullptr;
+  std::int64_t* d_offs     = nullptr;
+  std::size_t   offs_cap   = 0;
+
+  std::int32_t* h_scalars  = nullptr;  // [0]=gap_seq_count, [1]=batch_max_len
+  std::int32_t* d_scalars  = nullptr;
+
+  cudaEvent_t   done_ev    = nullptr;
+  bool          ev_valid   = false;
+
+  void init_event() {
+    if (!ev_valid) {
+      DNATOK_CHECK_CUDA(cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming));
+      ev_valid = true;
+    }
+    if (!h_scalars) {
+      DNATOK_CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&h_scalars),
+                                      16 * sizeof(std::int32_t),
+                                      cudaHostAllocMapped));
+      DNATOK_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_scalars),
+                                                 h_scalars, 0));
+    }
+  }
+
+  void ensure_bytes(std::size_t need) {
+    if (need <= bytes_cap && h_bytes != nullptr) return;
+    if (h_bytes) {
+      cudaFreeHost(h_bytes);
+      h_bytes = nullptr;
+      d_bytes = nullptr;
+    }
+    std::size_t cap = std::max<std::size_t>(need, 65536);
+    if (cap >= (1ULL << 20)) {
+      cap = (cap + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+    }
+    DNATOK_CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&h_bytes), cap,
+                                    cudaHostAllocMapped));
+    DNATOK_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_bytes),
+                                               h_bytes, 0));
+    bytes_cap = cap;
+  }
+
+  void ensure_offs(std::size_t need_elems) {
+    if (need_elems <= offs_cap && h_offs != nullptr) return;
+    if (h_offs) {
+      cudaFreeHost(h_offs);
+      h_offs = nullptr;
+      d_offs = nullptr;
+    }
+    std::size_t cap = std::max<std::size_t>(need_elems, 1024);
+    DNATOK_CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&h_offs),
+                                    cap * sizeof(std::int64_t),
+                                    cudaHostAllocMapped));
+    DNATOK_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_offs),
+                                               h_offs, 0));
+    offs_cap = cap;
+  }
+
+  void destroy() noexcept {
+    if (ev_valid && done_ev) {
+      cudaEventDestroy(done_ev);
+      done_ev  = nullptr;
+      ev_valid = false;
+    }
+    if (h_bytes) {
+      cudaFreeHost(h_bytes);
+      h_bytes   = nullptr;
+      d_bytes   = nullptr;
+      bytes_cap = 0;
+    }
+    if (h_offs) {
+      cudaFreeHost(h_offs);
+      h_offs   = nullptr;
+      d_offs   = nullptr;
+      offs_cap = 0;
+    }
+    if (h_scalars) {
+      cudaFreeHost(h_scalars);
+      h_scalars = nullptr;
+      d_scalars = nullptr;
+    }
+  }
+};
+
+// Apply ordered C++ normalizers + Bit-7 barrier pre-tokenization to one ASCII slice!
+static void transform_and_pack_barriers(
+    const char* src,
+    std::size_t len,
+    const std::vector<NormOp>& norm_ops,
+    int pretok_mode,
+    std::uint8_t pretok_delim,
+    std::string& scratch_a,
+    std::string& scratch_b,
+    std::vector<std::uint8_t>& out_buf) {
+  const char* cur_ptr = src;
+  std::size_t cur_len = len;
+
+  if (!norm_ops.empty()) {
+    scratch_a.assign(src, len);
+    for (const auto& op : norm_ops) {
+      if (op.type == NORM_STRIP) {
+        std::size_t s = 0, e = scratch_a.size();
+        if (op.strip_l) {
+          while (s < e && is_ascii_ws(static_cast<std::uint8_t>(scratch_a[s]))) ++s;
+        }
+        if (op.strip_r) {
+          while (e > s && is_ascii_ws(static_cast<std::uint8_t>(scratch_a[e - 1]))) --e;
+        }
+        if (s > 0 || e < scratch_a.size()) {
+          scratch_a = scratch_a.substr(s, e - s);
+        }
+      } else if (op.type == NORM_LOWERCASE) {
+        for (char& c : scratch_a) {
+          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        }
+      } else if (op.type == NORM_UPPERCASE) {
+        for (char& c : scratch_a) {
+          if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+        }
+      } else if (op.type == NORM_PREPEND) {
+        // Rust tokenizers::normalizers::Prepend is a no-op on empty string ""
+        if (!scratch_a.empty() && !op.content.empty()) {
+          scratch_b.clear();
+          scratch_b.reserve(op.content.size() + scratch_a.size());
+          scratch_b.append(op.content);
+          scratch_b.append(scratch_a);
+          scratch_a.swap(scratch_b);
+        }
+      } else if (op.type == NORM_REGEX_CARET) {
+        // Rust Oniguruma Replace(Regex("^"), content): no-op on "", otherwise
+        // inserts content at index 0 and after every non-trailing '\n' (i + 1 < sz).
+        if (!scratch_a.empty() && !op.content.empty()) {
+          scratch_b.clear();
+          scratch_b.reserve(scratch_a.size() + op.content.size() * 2);
+          scratch_b.append(op.content);
+          const std::size_t sz = scratch_a.size();
+          for (std::size_t i = 0; i < sz; ++i) {
+            const char ch = scratch_a[i];
+            scratch_b.push_back(ch);
+            if (ch == '\n' && (i + 1) < sz) {
+              scratch_b.append(op.content);
+            }
+          }
+          scratch_a.swap(scratch_b);
+        }
+      } else if (op.type == NORM_REPLACE_STR) {
+        if (!op.pat.empty()) {
+          scratch_b.clear();
+          scratch_b.reserve(scratch_a.size());
+          std::size_t pos = 0;
+          while (true) {
+            const std::size_t f = scratch_a.find(op.pat, pos);
+            if (f == std::string::npos) {
+              scratch_b.append(scratch_a, pos, scratch_a.size() - pos);
+              break;
+            }
+            scratch_b.append(scratch_a, pos, f - pos);
+            scratch_b.append(op.content);
+            pos = f + op.pat.size();
+          }
+          scratch_a.swap(scratch_b);
+        }
+      } else if (op.type == NORM_REPLACE_N_RUN) {
+        // Exact C++ linear scan for N{min_n,} -> content (e.g. GENA-LM N{10,} -> '-')
+        scratch_b.clear();
+        scratch_b.reserve(scratch_a.size());
+        std::size_t i = 0;
+        const std::size_t n_sz = scratch_a.size();
+        const std::size_t min_n = static_cast<std::size_t>(std::max(1, op.min_n));
+        while (i < n_sz) {
+          if (scratch_a[i] == 'N') {
+            std::size_t j = i + 1;
+            while (j < n_sz && scratch_a[j] == 'N') ++j;
+            if (j - i >= min_n) {
+              scratch_b.append(op.content);
+            } else {
+              scratch_b.append(scratch_a, i, j - i);
+            }
+            i = j;
+          } else {
+            scratch_b.push_back(scratch_a[i]);
+            ++i;
+          }
+        }
+        scratch_a.swap(scratch_b);
+      }
+    }
+    cur_ptr = scratch_a.data();
+    cur_len = scratch_a.size();
+  }
+
+  out_buf.clear();
+  out_buf.reserve(cur_len);
+
+  if (pretok_mode == PRETOK_NONE) {
+    const auto* u = reinterpret_cast<const std::uint8_t*>(cur_ptr);
+    out_buf.assign(u, u + cur_len);
+    return;
+  }
+
+  // Enforce all 5 Co-Scientist Piecewise Stuttering Confluence invariants (CE 1A-1E)!
+  bool saw_dropped_gap = false;
+  for (std::size_t i = 0; i < cur_len; ++i) {
+    const std::uint8_t b = static_cast<std::uint8_t>(cur_ptr[i]) & 0x7Fu;
+    if (pretok_mode == PRETOK_WHITESPACE) {
+      if (is_ascii_ws(b)) {
+        saw_dropped_gap = true;
+        continue;
+      }
+      if (!out_buf.empty()) {
+        const std::uint8_t prev_b = out_buf.back() & 0x7Fu;
+        if (saw_dropped_gap || (is_ascii_word(b) != is_ascii_word(prev_b))) {
+          out_buf.back() |= 0x80u;  // CE 1C + word/punct boundary
+        }
+      }
+      out_buf.push_back(b);
+      saw_dropped_gap = false;
+    } else if (pretok_mode == PRETOK_WHITESPACE_SPL) {
+      if (is_ascii_ws(b)) {
+        saw_dropped_gap = true;
+        continue;
+      }
+      if (!out_buf.empty() && saw_dropped_gap) {
+        out_buf.back() |= 0x80u;  // CE 1C
+      }
+      out_buf.push_back(b);
+      saw_dropped_gap = false;
+    } else if (pretok_mode == PRETOK_SPLIT_REMOVED) {
+      if (b == pretok_delim) {
+        saw_dropped_gap = true;
+        continue;
+      }
+      if (!out_buf.empty() && saw_dropped_gap) {
+        out_buf.back() |= 0x80u;  // CE 1C
+      }
+      out_buf.push_back(b);
+      saw_dropped_gap = false;
+    } else if (pretok_mode == PRETOK_SPLIT_ISOLATED) {
+      // CE 1D: BOTH sides of every isolated delimiter carry a barrier ("A--T" -> ["A","-","-","T"])!
+      if (!out_buf.empty()) {
+        const std::uint8_t prev_b = out_buf.back() & 0x7Fu;
+        if (b == pretok_delim || prev_b == pretok_delim) {
+          out_buf.back() |= 0x80u;
+        }
+      }
+      out_buf.push_back(b);
+    }
+  }
+  if (!out_buf.empty()) {
+    out_buf.back() &= 0x7Fu;  // clear trailing barrier on final byte
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public Class: DNATokBPE
+// ---------------------------------------------------------------------------
 
 class DNATokBPE {
 public:
   DNATokBPE(const std::string& merges_path,
             std::vector<std::int32_t> byte_to_id_lut,
             std::int32_t              max_iters)
-    : max_iters_{max_iters}
-  {
+      : max_iters_{max_iters > 0 ? max_iters : 1024} {
     if (byte_to_id_lut.size() != 256) {
       throw std::invalid_argument("byte_to_id_lut must have length 256");
     }
-    if (max_iters_ <= 0) max_iters_ = 1024;
 
-    // Build vocab + merge pairs on host.
+    DNATOK_CHECK_CUDA(cudaGetDevice(&device_id_));
+    cudaDeviceProp prop{};
+    DNATOK_CHECK_CUDA(cudaGetDeviceProperties(&prop, device_id_));
+    is_integrated_  = (prop.integrated != 0 && prop.canMapHostMemory != 0);
+    num_sms_        = std::max(1, prop.multiProcessorCount);
+    max_optin_smem_ = static_cast<int>(prop.sharedMemPerBlockOptin);
+
+    constexpr int smem_8192 = 11 * 8192 + 256;
+    cudaFuncAttributes fn_attr{};
+    if (cudaFuncGetAttributes(&fn_attr, bpe_sram_v2_kernel<32, 5>) == cudaSuccess) {
+      const int avail_dyn = max_optin_smem_ - static_cast<int>(fn_attr.sharedSizeBytes);
+      if (avail_dyn >= smem_8192) {
+        cudaError_t attr_err = cudaFuncSetAttribute(
+            bpe_sram_v2_kernel<32, 5>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            smem_8192);
+        if (attr_err == cudaSuccess) {
+          supports_sram_8192_ = true;
+        } else {
+          cudaGetLastError();
+        }
+      }
+    } else {
+      cudaGetLastError();
+    }
+
     vocab_ = build_vocab_from_merges(merges_path);
 
-    // Caller-supplied byte→initial-id LUT. The Python wrapper currently
-    // passes the IDENTITY map (byte b → id b) because our internal vocab
-    // seeds byte symbols at exactly those slots in build_vocab_from_merges
-    // above. We accept a LUT parameter so a future caller can specialise
-    // it (e.g. fold non-DNA bytes to UNK before the merge loop sees them).
-    DNATOK_CHECK_CUDA(cudaMalloc(&d_byte_to_id_, 256 * sizeof(std::int32_t)));
-    DNATOK_CHECK_CUDA(cudaMemcpy(d_byte_to_id_, byte_to_id_lut.data(),
-                                  256 * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice));
+    const std::int32_t safe_unmapped_id = vocab_.add_token("<__dnatok_unmapped__>");
+    std::vector<std::int32_t>  lut32(256);
+    std::vector<std::uint16_t> lut16(256);
 
-    // Build device merge map (cuCollections static_map).
-    std::size_t cap = std::max<std::size_t>(static_cast<std::size_t>(vocab_.pairs.size() * 2 + 32),
-                                              std::size_t{64});
-    map_ = std::make_unique<PairMap>(cap, cuco::empty_key{EMPTY_KEY},
-                                      cuco::empty_value{EMPTY_VAL});
-    if (!vocab_.pairs.empty()) {
-      thrust::device_vector<cuco::pair<PairKey, PairVal>> d_pairs(vocab_.pairs.size());
-      std::vector<cuco::pair<PairKey, PairVal>> h_pairs;
-      h_pairs.reserve(vocab_.pairs.size());
-      for (auto& p : vocab_.pairs) h_pairs.emplace_back(p.first, p.second);
-      DNATOK_CHECK_CUDA(cudaMemcpy(thrust::raw_pointer_cast(d_pairs.data()),
-                                    h_pairs.data(),
-                                    h_pairs.size() * sizeof(cuco::pair<PairKey, PairVal>),
-                                    cudaMemcpyHostToDevice));
-      map_->insert(d_pairs.begin(), d_pairs.end());
+    const std::size_t V = vocab_.id_to_token.size();
+    const std::uint32_t max_rank =
+        vocab_.rules.empty() ? 0u : vocab_.rules.back().rank;
+    use_compact_ = (V <= 65534 && max_rank < 65534);
+    num_merges_  = static_cast<int>(max_rank + 1);
+
+    for (int b = 0; b < 256; ++b) {
+      std::int32_t id = byte_to_id_lut[b];
+      if (id < 0 || id >= static_cast<std::int32_t>(V)) id = safe_unmapped_id;
+      lut32[b] = id;
+      lut16[b] = use_compact_ ? static_cast<std::uint16_t>(id) : 0u;
     }
+
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_byte_to_id32_, 256 * sizeof(std::int32_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_byte_to_id32_, lut32.data(),
+                                 256 * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice));
+
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_byte_to_id16_, 256 * sizeof(std::uint16_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_byte_to_id16_, lut16.data(),
+                                 256 * sizeof(std::uint16_t),
+                                 cudaMemcpyHostToDevice));
+
+    const int sym_words = (num_merges_ + 31) >> 5;
+    std::vector<std::uint32_t> h_sym_bits(std::max(1, sym_words), 0u);
+    std::vector<std::uint32_t> h_rule_ab16(std::max(1, num_merges_), 0u);
+    std::vector<std::uint64_t> h_rule_ab32(std::max(1, num_merges_), 0ULL);
+    std::vector<std::uint16_t> h_min_right16(V, NO_MERGE16);
+    std::vector<std::uint16_t> h_min_left16(V, NO_MERGE16);
+    std::vector<std::uint32_t> h_min_right32(V, NO_MERGE32);
+    std::vector<std::uint32_t> h_min_left32(V, NO_MERGE32);
+
+    for (const auto& r : vocab_.rules) {
+      if (r.id_a == r.id_b) {
+        h_sym_bits[r.rank >> 5] |= (1u << (r.rank & 31));
+      }
+      h_rule_ab32[r.rank] =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.id_a)) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.id_b));
+      if (r.rank < h_min_right32[r.id_b]) h_min_right32[r.id_b] = r.rank;
+      if (r.rank < h_min_left32[r.id_a])  h_min_left32[r.id_a]  = r.rank;
+      if (use_compact_) {
+        h_rule_ab16[r.rank] = (static_cast<std::uint32_t>(r.id_a) << 16) |
+                              static_cast<std::uint32_t>(r.id_b);
+        const auto rk16 = static_cast<std::uint16_t>(r.rank);
+        if (rk16 < h_min_right16[r.id_b]) h_min_right16[r.id_b] = rk16;
+        if (rk16 < h_min_left16[r.id_a])  h_min_left16[r.id_a]  = rk16;
+      }
+    }
+
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_sym_bits_, h_sym_bits.size() * sizeof(std::uint32_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_sym_bits_, h_sym_bits.data(),
+                                 h_sym_bits.size() * sizeof(std::uint32_t),
+                                 cudaMemcpyHostToDevice));
+
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_rule_ab32_, h_rule_ab32.size() * sizeof(std::uint64_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_rule_ab32_, h_rule_ab32.data(),
+                                 h_rule_ab32.size() * sizeof(std::uint64_t),
+                                 cudaMemcpyHostToDevice));
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_min_right32_, V * sizeof(std::uint32_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_min_right32_, h_min_right32.data(),
+                                 V * sizeof(std::uint32_t),
+                                 cudaMemcpyHostToDevice));
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_min_left32_, V * sizeof(std::uint32_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_min_left32_, h_min_left32.data(),
+                                 V * sizeof(std::uint32_t),
+                                 cudaMemcpyHostToDevice));
+
+    int log2_m = 6;
+    while ((1ULL << log2_m) < static_cast<std::size_t>(vocab_.rules.size() * 2 + 16)) {
+      ++log2_m;
+    }
+    const std::size_t cap = 1ULL << log2_m;
+    table_mask_           = static_cast<std::uint32_t>(cap - 1);
+    table_shift32_        = static_cast<std::uint32_t>(32 - log2_m);
+    table_shift64_        = static_cast<std::uint32_t>(64 - log2_m);
+
+    if (use_compact_) {
+      std::vector<std::uint64_t> h_tbl(cap, EMPTY_SLOT64);
+      for (const auto& r : vocab_.rules) {
+        const std::uint32_t k = (static_cast<std::uint32_t>(r.id_a) << 16) |
+                                static_cast<std::uint32_t>(r.id_b);
+        const std::uint32_t val = (static_cast<std::uint32_t>(r.rank) << 16) |
+                                  static_cast<std::uint32_t>(r.new_id);
+        std::uint32_t slot = ((k ^ (k >> 16)) * 2654435769u) >> table_shift32_;
+        while (h_tbl[slot] != EMPTY_SLOT64) {
+          slot = (slot + 1u) & table_mask_;
+        }
+        h_tbl[slot] = (static_cast<std::uint64_t>(k) << 32) |
+                      static_cast<std::uint64_t>(val);
+      }
+      DNATOK_CHECK_CUDA(cudaMalloc(&d_compact_table_, cap * sizeof(std::uint64_t)));
+      DNATOK_CHECK_CUDA(cudaMemcpy(d_compact_table_, h_tbl.data(),
+                                   cap * sizeof(std::uint64_t),
+                                   cudaMemcpyHostToDevice));
+
+      DNATOK_CHECK_CUDA(cudaMalloc(&d_rule_ab_, h_rule_ab16.size() * sizeof(std::uint32_t)));
+      DNATOK_CHECK_CUDA(cudaMemcpy(d_rule_ab_, h_rule_ab16.data(),
+                                   h_rule_ab16.size() * sizeof(std::uint32_t),
+                                   cudaMemcpyHostToDevice));
+      DNATOK_CHECK_CUDA(cudaMalloc(&d_min_right_rule_, V * sizeof(std::uint16_t)));
+      DNATOK_CHECK_CUDA(cudaMemcpy(d_min_right_rule_, h_min_right16.data(),
+                                   V * sizeof(std::uint16_t),
+                                   cudaMemcpyHostToDevice));
+      DNATOK_CHECK_CUDA(cudaMalloc(&d_min_left_rule_, V * sizeof(std::uint16_t)));
+      DNATOK_CHECK_CUDA(cudaMemcpy(d_min_left_rule_, h_min_left16.data(),
+                                   V * sizeof(std::uint16_t),
+                                   cudaMemcpyHostToDevice));
+    }
+
+    // Build flat substring->id table for BOTH compact AND wide (V > 65,535) vocabularies!
+    int log2_s = 6;
+    while ((1ULL << log2_s) < (V * 2 + 16)) ++log2_s;
+    const std::size_t str_cap = 1ULL << log2_s;
+    str_mask_  = static_cast<std::uint32_t>(str_cap - 1);
+    str_shift_ = static_cast<std::uint32_t>(64 - log2_s);
+
+    std::vector<SubstrSlot> h_str_tbl(
+        str_cap, SubstrSlot{0xFFFFFFFFFFFFFFFFULL, 0u, 0u, 0u, 0u});
+    std::vector<std::uint8_t> h_pool;
+    h_pool.reserve(V * 8);
+
+    for (std::size_t tid = 0; tid < V; ++tid) {
+      if (static_cast<std::int32_t>(tid) == safe_unmapped_id) continue;
+      if (h_min_left32[tid] == NO_MERGE32 && h_min_right32[tid] == NO_MERGE32) continue;
+      const std::string& s = vocab_.id_to_token[tid];
+      if (s.empty() || s.size() > 65534) continue;
+      const auto off = static_cast<std::uint32_t>(h_pool.size());
+      h_pool.insert(h_pool.end(), s.begin(), s.end());
+      const std::uint64_t h = fnv1a_64_masked(
+          reinterpret_cast<const std::uint8_t*>(s.data()),
+          static_cast<int>(s.size()), false);
+      std::uint32_t slot =
+          static_cast<std::uint32_t>((h * 11400714819323198485ULL) >> str_shift_);
+      while (h_str_tbl[slot].hash != 0xFFFFFFFFFFFFFFFFULL) {
+        slot = (slot + 1u) & str_mask_;
+      }
+      h_str_tbl[slot] = SubstrSlot{
+          h, off, static_cast<std::uint32_t>(tid),
+          static_cast<std::uint16_t>(s.size()), 0u};
+    }
+    if (h_pool.empty()) h_pool.push_back(0u);
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_str_table_, str_cap * sizeof(SubstrSlot)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_str_table_, h_str_tbl.data(),
+                                 str_cap * sizeof(SubstrSlot),
+                                 cudaMemcpyHostToDevice));
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_str_pool_, h_pool.size()));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_str_pool_, h_pool.data(),
+                                 h_pool.size(),
+                                 cudaMemcpyHostToDevice));
+
+    std::vector<MergeSlot128> h_wide(
+        cap, MergeSlot128{0xFFFFFFFFFFFFFFFFULL, 0ULL});
+    for (const auto& r : vocab_.rules) {
+      const std::uint64_t k =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.id_a)) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.id_b));
+      const std::uint64_t val =
+          (static_cast<std::uint64_t>(r.rank) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.new_id));
+      std::uint64_t mix = k ^ (k >> 33);
+      mix *= 0xff51afd7ed558ccdULL;
+      mix ^= (mix >> 33);
+      std::uint32_t slot = static_cast<std::uint32_t>(mix >> table_shift64_);
+      while (h_wide[slot].key != 0xFFFFFFFFFFFFFFFFULL) {
+        slot = (slot + 1u) & table_mask_;
+      }
+      h_wide[slot] = MergeSlot128{k, val};
+    }
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_wide_table_, cap * sizeof(MergeSlot128)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_wide_table_, h_wide.data(),
+                                 cap * sizeof(MergeSlot128),
+                                 cudaMemcpyHostToDevice));
   }
 
   ~DNATokBPE() {
-    // Destructor must not throw — log & swallow any CUDA error.
-    if (d_byte_to_id_) {
-      cudaError_t err = cudaFree(d_byte_to_id_);
-      if (err != cudaSuccess) {
-        std::cerr << "[dnatok_bpe] cudaFree(d_byte_to_id_) failed: "
-                  << cudaGetErrorString(err) << std::endl;
-      }
-      d_byte_to_id_ = nullptr;
+    for (auto& s : ring_) s.destroy();
+    if (h_halo_meta_pinned_) {
+      cudaFreeHost(h_halo_meta_pinned_);
+      h_halo_meta_pinned_ = nullptr;
+      d_halo_meta_mapped_ = nullptr;
     }
+    auto safe_free = [](void* ptr) {
+      if (ptr) cudaFree(ptr);
+    };
+    safe_free(d_byte_to_id32_);
+    safe_free(d_byte_to_id16_);
+    safe_free(d_sym_bits_);
+    safe_free(d_compact_table_);
+    safe_free(d_wide_table_);
+    safe_free(d_rule_ab_);
+    safe_free(d_min_right_rule_);
+    safe_free(d_min_left_rule_);
+    safe_free(d_rule_ab32_);
+    safe_free(d_min_right32_);
+    safe_free(d_min_left32_);
+    safe_free(d_str_table_);
+    safe_free(d_str_pool_);
   }
 
-  std::int32_t vocab_size() const { return static_cast<std::int32_t>(vocab_.id_to_token.size()); }
+  std::int32_t vocab_size() const {
+    return static_cast<std::int32_t>(vocab_.id_to_token.size());
+  }
 
   const std::string& id_to_token(std::int32_t id) const {
-    if (id < 0 || id >= static_cast<std::int32_t>(vocab_.id_to_token.size()))
+    if (id < 0 || id >= static_cast<std::int32_t>(vocab_.id_to_token.size())) {
       throw std::out_of_range("id out of range");
+    }
     return vocab_.id_to_token[id];
   }
 
+  void set_halo_multi_sm(bool enabled) {
+    enable_halo_multi_sm_ = enabled;
+  }
 
-  // tokenize_batch: entry-pool bucket scheduling.
-  //   The v2 path above is left in source as a buggy reference; this is
-  //   the one that should be used. Identical I/O contract to
-  //   tokenize_batch().
+  // Configure C++ normalizer + pre-tokenizer barrier pipeline + GPU remap table once at setup!
+  void configure_pipeline(
+      const std::vector<std::tuple<int, int, int, std::string, std::string>>& norm_spec,
+      int pretok_mode,
+      int pretok_delim_byte,
+      torch::Tensor remap_cpu,
+      std::int64_t pad_id) {
+    c10::cuda::CUDAGuard device_guard(device_id_);
+    norm_ops_.clear();
+    for (const auto& tup : norm_spec) {
+      NormOp op;
+      op.type    = std::get<0>(tup);
+      op.strip_l = (std::get<1>(tup) != 0);
+      op.strip_r = (std::get<2>(tup) != 0);
+      op.min_n   = std::get<1>(tup);
+      op.pat     = std::get<3>(tup);
+      op.content = std::get<4>(tup);
+      norm_ops_.push_back(std::move(op));
+    }
+    pretok_mode_  = pretok_mode;
+    pretok_delim_ = static_cast<std::uint8_t>(pretok_delim_byte & 0x7F);
+    pad_id_       = pad_id;
+    remap_cuda_   = remap_cpu.to(torch::Device(torch::kCUDA, device_id_), torch::kInt64).contiguous();
+    pipeline_configured_ = true;
+  }
+
+  // Fast end-to-end C++ PyUnicode_IS_ASCII -> Warp-Halo GPU BPE -> Fused Remap+Pad+Mask!
+  // Returns (ids[B, max_len] int64 cuda, mask[B, max_len] int64 cuda, ok_ascii_flag).
+  // When fixed_max_cols > 0 (e.g. async dual-stream prefetcher), executes with ZERO host sync!
+  std::tuple<torch::Tensor, torch::Tensor, bool>
+  encode_py_batch(pybind11::sequence py_seqs, bool left_pad, int fixed_max_cols = 0) {
+    if (!pipeline_configured_) {
+      throw std::runtime_error("configure_pipeline() must be called before encode_py_batch()");
+    }
+    c10::cuda::CUDAGuard device_guard(device_id_);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_id_).stream();
+
+    const int B = static_cast<int>(pybind11::len(py_seqs));
+    auto dev_i64 = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA, device_id_);
+    if (B == 0) {
+      return {torch::empty({0, 0}, dev_i64), torch::empty({0, 0}, dev_i64), true};
+    }
+
+    // 1. Validate PyUnicode_IS_ASCII(obj) across all B strings (CE 1E: rejects Latin-1 >=0x80)
+    std::vector<const char*> raw_ptrs(B, nullptr);
+    std::vector<std::size_t> raw_lens(B, 0);
+    std::int64_t approx_bytes = 0;
+
+    PyObject* seq_obj = py_seqs.ptr();
+    const bool is_fast_seq = PyList_CheckExact(seq_obj) || PyTuple_CheckExact(seq_obj);
+
+    for (int i = 0; i < B; ++i) {
+      PyObject* item = is_fast_seq
+          ? (PyList_CheckExact(seq_obj) ? PyList_GET_ITEM(seq_obj, i)
+                                        : PyTuple_GET_ITEM(seq_obj, i))
+          : py_seqs[i].ptr();
+      if (!PyUnicode_Check(item) || !PyUnicode_IS_ASCII(item)) {
+        return {torch::Tensor(), torch::Tensor(), false};
+      }
+      raw_ptrs[i] = reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(item));
+      raw_lens[i] = static_cast<std::size_t>(PyUnicode_GET_LENGTH(item));
+      approx_bytes += static_cast<std::int64_t>(raw_lens[i]);
+    }
+
+    HostArenaSlot& slot = ring_[ring_cursor_++ & 3];
+    slot.init_event();
+    DNATOK_CHECK_CUDA(cudaEventSynchronize(slot.done_ev));
+    slot.ensure_offs(static_cast<std::size_t>(B + 1));
+
+    int T_max = 0;
+    std::int64_t total_bytes = 0;
+
+    bool use_direct_raw_copy = norm_ops_.empty() && (pretok_mode_ == PRETOK_NONE);
+    if (!use_direct_raw_copy && norm_ops_.empty()) {
+      // Fast pure-sequence scan: for DNABERT-2, DNABERT-S, GROVER, GenomeOcean,
+      // Mistral-DNA, Omni-DNA (norm=None, pre_tokenizer=Whitespace/Split),
+      // >99.9% of genomic batches contain zero whitespace/punctuation barriers!
+      bool all_pure = true;
+      const int pm = pretok_mode_;
+      const std::uint8_t pd = pretok_delim_;
+      for (int i = 0; i < B && all_pure; ++i) {
+        const auto* u = reinterpret_cast<const std::uint8_t*>(raw_ptrs[i]);
+        const std::size_t sz = raw_lens[i];
+        std::uint8_t bad = 0;
+        if (pm == PRETOK_WHITESPACE) {
+          for (std::size_t j = 0; j < sz; ++j) {
+            bad |= static_cast<std::uint8_t>(!is_ascii_word(u[j]));
+          }
+        } else if (pm == PRETOK_WHITESPACE_SPL) {
+          for (std::size_t j = 0; j < sz; ++j) {
+            bad |= static_cast<std::uint8_t>(is_ascii_ws(u[j]));
+          }
+        } else if (pm == PRETOK_SPLIT_REMOVED || pm == PRETOK_SPLIT_ISOLATED) {
+          for (std::size_t j = 0; j < sz; ++j) {
+            bad |= static_cast<std::uint8_t>(u[j] == pd);
+          }
+        }
+        if (bad != 0) all_pure = false;
+      }
+      if (all_pure) {
+        use_direct_raw_copy = true;
+      }
+    }
+
+    if (use_direct_raw_copy) {
+      slot.h_offs[0] = 0;
+      for (int i = 0; i < B; ++i) {
+        const int sz = static_cast<int>(raw_lens[i]);
+        if (sz > T_max) T_max = sz;
+        total_bytes += sz;
+        slot.h_offs[i + 1] = total_bytes;
+      }
+      slot.ensure_bytes(static_cast<std::size_t>(std::max<std::int64_t>(1, total_bytes)));
+      #ifdef _OPENMP
+      const int n_omp = is_integrated_ ? 4 : 8;
+      #pragma omp parallel for num_threads(n_omp) if(total_bytes >= 262144 && B >= 8)
+      #endif
+      for (int i = 0; i < B; ++i) {
+        const std::size_t sz = raw_lens[i];
+        if (sz > 0) {
+          std::memcpy(slot.h_bytes + slot.h_offs[i], raw_ptrs[i], sz);
+        }
+      }
+    } else {
+      // Release GIL and transform in parallel C++17 reusing persistent staged_rows_ buffers!
+      if (static_cast<int>(staged_rows_.size()) < B) {
+        staged_rows_.resize(B);
+      }
+      {
+        pybind11::gil_scoped_release release_gil;
+        #ifdef _OPENMP
+        const int n_omp = is_integrated_ ? 4 : 8;
+        #pragma omp parallel num_threads(n_omp) if(approx_bytes >= 262144 && B >= 8)
+        #endif
+        {
+          std::string sc_a, sc_b;
+          #ifdef _OPENMP
+          #pragma omp for schedule(static)
+          #endif
+          for (int i = 0; i < B; ++i) {
+            transform_and_pack_barriers(
+                raw_ptrs[i], raw_lens[i], norm_ops_, pretok_mode_, pretok_delim_,
+                sc_a, sc_b, staged_rows_[i]);
+          }
+        }
+      }
+      slot.h_offs[0] = 0;
+      for (int i = 0; i < B; ++i) {
+        const int sz = static_cast<int>(staged_rows_[i].size());
+        if (sz > T_max) T_max = sz;
+        total_bytes += sz;
+        slot.h_offs[i + 1] = total_bytes;
+      }
+      slot.ensure_bytes(static_cast<std::size_t>(std::max<std::int64_t>(1, total_bytes)));
+      for (int i = 0; i < B; ++i) {
+        const std::size_t sz = staged_rows_[i].size();
+        if (sz > 0) {
+          std::memcpy(slot.h_bytes + slot.h_offs[i], staged_rows_[i].data(), sz);
+        }
+      }
+    }
+
+    if (T_max == 0) {
+      DNATOK_CHECK_CUDA(cudaEventRecord(slot.done_ev, stream));
+      return {torch::empty({B, 0}, dev_i64), torch::empty({B, 0}, dev_i64), true};
+    }
+
+    const int out_cols_cap = std::max(1, T_max);
+    const bool has_barriers = !use_direct_raw_copy && (pretok_mode_ != PRETOK_NONE);
+
+    // Reset device scalars [0]=gap_seq_count, [1]=batch_max_len in mapped slot
+    slot.h_scalars[0] = 0;
+    slot.h_scalars[1] = 0;
+    std::int32_t* d_gap_cnt = slot.d_scalars;
+    std::int32_t* d_max_len = slot.d_scalars + 1;
+    if (!is_integrated_) {
+      ensure_scalar_workspace();
+      DNATOK_CHECK_CUDA(cudaMemsetAsync(ws_dev_scalars_.data_ptr<std::int32_t>(), 0,
+                                        2 * sizeof(std::int32_t), stream));
+      d_gap_cnt = ws_dev_scalars_.data_ptr<std::int32_t>();
+      d_max_len = d_gap_cnt + 1;
+    }
+
+    dispatch_core_bpe(slot, B, T_max, total_bytes, out_cols_cap,
+                      has_barriers, /*zero_tail=*/false, d_gap_cnt, d_max_len, stream);
+
+    int final_cols = fixed_max_cols;
+    if (final_cols <= 0) {
+      // Single 4-byte scalar sync to obtain exact batch max_len for 2D PyTorch TensorImpl::sizes_
+      if (!is_integrated_) {
+        DNATOK_CHECK_CUDA(cudaMemcpyAsync(&slot.h_scalars[1], d_max_len, sizeof(std::int32_t),
+                                          cudaMemcpyDeviceToHost, stream));
+      }
+      DNATOK_CHECK_CUDA(cudaStreamSynchronize(stream));
+      final_cols = static_cast<int>(slot.h_scalars[1]);
+    }
+
+    if (final_cols <= 0) {
+      DNATOK_CHECK_CUDA(cudaEventRecord(slot.done_ev, stream));
+      return {torch::empty({B, 0}, dev_i64), torch::empty({B, 0}, dev_i64), true};
+    }
+
+    torch::Tensor out_ids  = torch::empty({B, final_cols}, dev_i64);
+    torch::Tensor out_mask = torch::empty({B, final_cols}, dev_i64);
+    const int out_stride = static_cast<int>(ws_out_tokens_.size(1));
+    dim3 grid_ep((final_cols + 255) / 256, B);
+    bpe_remap_pad_mask_kernel<<<grid_ep, 256, 0, stream>>>(
+        ws_out_tokens_.data_ptr<std::int32_t>(),
+        out_stride,
+        ws_out_lengths_.data_ptr<std::int32_t>(),
+        remap_cuda_.data_ptr<std::int64_t>(),
+        pad_id_,
+        left_pad,
+        B,
+        final_cols,
+        out_ids.data_ptr<std::int64_t>(),
+        out_mask.data_ptr<std::int64_t>());
+
+    DNATOK_CHECK_CUDA(cudaEventRecord(slot.done_ev, stream));
+    DNATOK_CHECK_CUDA(cudaGetLastError());
+    return {out_ids, out_mask, true};
+  }
+
+  // Backward-compatible raw byte-string API
   std::pair<torch::Tensor, torch::Tensor>
   tokenize_batch(const std::vector<std::string>& texts) {
+    c10::cuda::CUDAGuard device_guard(device_id_);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_id_).stream();
+
     const int B = static_cast<int>(texts.size());
+    auto dev_opts_i32 =
+        torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, device_id_);
     if (B == 0) {
-      return {torch::empty({0, 0}, torch::dtype(torch::kInt32).device(torch::kCUDA)),
-              torch::empty({0},   torch::dtype(torch::kInt32).device(torch::kCUDA))};
+      return {torch::empty({0, 0}, dev_opts_i32),
+              torch::empty({0}, dev_opts_i32)};
     }
+
     int T_max = 0;
-    std::vector<std::int32_t> byte_offsets(B + 1, 0);
+    std::int64_t total_bytes = 0;
     for (int i = 0; i < B; ++i) {
-      byte_offsets[i + 1] = byte_offsets[i] + static_cast<std::int32_t>(texts[i].size());
-      if (static_cast<int>(texts[i].size()) > T_max) T_max = static_cast<int>(texts[i].size());
+      const int sz = static_cast<int>(texts[i].size());
+      if (sz > T_max) T_max = sz;
+      total_bytes += static_cast<std::int64_t>(sz);
     }
-    if (T_max == 0) T_max = 1;
-    std::int32_t total_bytes = byte_offsets[B];
-    auto bytes_cpu  = torch::empty({total_bytes}, torch::dtype(torch::kUInt8).pinned_memory(true));
-    std::uint8_t* bytes_ptr = bytes_cpu.data_ptr<std::uint8_t>();
+    const int out_cols = std::max(1, T_max);
+
+    HostArenaSlot& slot = ring_[ring_cursor_++ & 3];
+    slot.init_event();
+    DNATOK_CHECK_CUDA(cudaEventSynchronize(slot.done_ev));
+    slot.ensure_bytes(static_cast<std::size_t>(std::max<std::int64_t>(1, total_bytes)));
+    slot.ensure_offs(static_cast<std::size_t>(B + 1));
+
+    std::int64_t cur = 0;
+    slot.h_offs[0] = 0;
     for (int i = 0; i < B; ++i) {
-      std::memcpy(bytes_ptr + byte_offsets[i], texts[i].data(), texts[i].size());
+      const std::size_t sz = texts[i].size();
+      if (sz > 0) {
+        std::memcpy(slot.h_bytes + cur, texts[i].data(), sz);
+      }
+      cur += static_cast<std::int64_t>(sz);
+      slot.h_offs[i + 1] = cur;
     }
-    auto offsets_cpu = torch::tensor(byte_offsets, torch::kInt32);
-    auto bytes_dev   = bytes_cpu.to(torch::kCUDA, /*non_blocking=*/true);
-    auto offsets_dev = offsets_cpu.to(torch::kCUDA, /*non_blocking=*/true);
 
-    int num_merges = static_cast<int>(vocab_.pairs.size());
-    int entry_pool_size = std::max(64, T_max * DNATOK_BPE_ENTRY_FACTOR);
-    int bits_words = (num_merges + 31) >> 5;
-    int excl_words = (T_max + 31) >> 5;
-    ensure_workspace(B, T_max, num_merges, entry_pool_size, bits_words,
-                     excl_words);
-    int T_kernel = static_cast<int>(ws_tokens_.size(1));
-    int E_kernel = static_cast<int>(ws_entry_pos_.size(1));
-    int W_kernel = static_cast<int>(ws_bucket_bits_.size(1));
-    int X_kernel = static_cast<int>(ws_excl_bits_.size(1));
-    ws_tokens_.narrow(0, 0, B).narrow(1, 0, T_max).zero_();
-
-    auto tokens_buf    = ws_tokens_.narrow(0, 0, B);
-    auto nxt_buf       = ws_nxt_.narrow(0, 0, B);
-    auto prv_buf       = ws_prv_.narrow(0, 0, B);
-    auto bucket_h_buf  = ws_bucket_h_.narrow(0, 0, B);
-    auto entry_pos_buf = ws_entry_pos_.narrow(0, 0, B);
-    auto entry_next_buf = ws_entry_next_.narrow(0, 0, B);
-    auto entry_cnt_buf  = ws_entry_count_.narrow(0, 0, B);
-    auto scratch_buf    = ws_scratch_.narrow(0, 0, B);
-    auto overflow_buf   = ws_overflow_.narrow(0, 0, B);
-    auto bits_buf       = ws_bucket_bits_.narrow(0, 0, B);
-    auto excl_buf       = ws_excl_bits_.narrow(0, 0, B);
-    auto lengths_out    = ws_lengths_out_.narrow(0, 0, B);
-
-    auto map_ref = map_->ref(cuco::find);
-    dim3 grid(B);
-    dim3 block(DNATOK_BLOCK_SIZE);
-
-    bpe_kernel<<<grid, block>>>(
-        map_ref,
-        bytes_dev.data_ptr<std::uint8_t>(),
-        offsets_dev.data_ptr<std::int32_t>(),
-        d_byte_to_id_,
-        tokens_buf.data_ptr<std::int32_t>(),
-        nxt_buf.data_ptr<std::int32_t>(),
-        prv_buf.data_ptr<std::int32_t>(),
-        bucket_h_buf.data_ptr<std::int32_t>(),
-        entry_pos_buf.data_ptr<std::int32_t>(),
-        entry_next_buf.data_ptr<std::int32_t>(),
-        entry_cnt_buf.data_ptr<std::int32_t>(),
-        scratch_buf.data_ptr<std::int32_t>(),
-        overflow_buf.data_ptr<std::int32_t>(),
-        bits_buf.data_ptr<std::int32_t>(),
-        excl_buf.data_ptr<std::int32_t>(),
-        lengths_out.data_ptr<std::int32_t>(),
-        T_kernel,
-        E_kernel,
-        num_merges,
-        W_kernel,
-        X_kernel);
-
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-      throw std::runtime_error(std::string("dnatok_bpe kernel launch failed: ") +
-                                cudaGetErrorString(err));
+    slot.h_scalars[0] = 0;
+    slot.h_scalars[1] = 0;
+    std::int32_t* d_gap_cnt = slot.d_scalars;
+    std::int32_t* d_max_len = slot.d_scalars + 1;
+    if (!is_integrated_) {
+      ensure_scalar_workspace();
+      DNATOK_CHECK_CUDA(cudaMemsetAsync(ws_dev_scalars_.data_ptr<std::int32_t>(), 0,
+                                        2 * sizeof(std::int32_t), stream));
+      d_gap_cnt = ws_dev_scalars_.data_ptr<std::int32_t>();
+      d_max_len = d_gap_cnt + 1;
     }
-    return {tokens_buf.narrow(1, 0, T_max), lengths_out};
+
+    dispatch_core_bpe(slot, B, T_max, total_bytes, out_cols,
+                      /*has_barriers=*/false, /*zero_tail=*/true,
+                      d_gap_cnt, d_max_len, stream);
+
+    DNATOK_CHECK_CUDA(cudaEventRecord(slot.done_ev, stream));
+    DNATOK_CHECK_CUDA(cudaGetLastError());
+
+    return {ws_out_tokens_.narrow(0, 0, B).narrow(1, 0, out_cols),
+            ws_out_lengths_.narrow(0, 0, B)};
   }
-
 
 private:
+  void dispatch_core_bpe(HostArenaSlot& slot,
+                         int B, int T_max, std::int64_t total_bytes, int out_cols,
+                         bool has_barriers, bool zero_tail,
+                         std::int32_t* d_gap_cnt, std::int32_t* d_max_len,
+                         cudaStream_t stream) {
+    const std::uint8_t* d_bytes_ptr = nullptr;
+    const std::int64_t* d_offs_ptr  = nullptr;
 
+    if (is_integrated_) {
+      d_bytes_ptr = slot.d_bytes;
+      d_offs_ptr  = slot.d_offs;
+    } else {
+      ensure_discrete_input(total_bytes, B + 1);
+      if (total_bytes > 0) {
+        DNATOK_CHECK_CUDA(cudaMemcpyAsync(
+            ws_dev_bytes_.data_ptr<std::uint8_t>(), slot.h_bytes,
+            static_cast<std::size_t>(total_bytes),
+            cudaMemcpyHostToDevice, stream));
+      }
+      DNATOK_CHECK_CUDA(cudaMemcpyAsync(
+          ws_dev_offs_.data_ptr<std::int64_t>(), slot.h_offs,
+          static_cast<std::size_t>(B + 1) * sizeof(std::int64_t),
+          cudaMemcpyHostToDevice, stream));
+      d_bytes_ptr = ws_dev_bytes_.data_ptr<std::uint8_t>();
+      d_offs_ptr  = ws_dev_offs_.data_ptr<std::int64_t>();
+    }
 
-  // Workspace for the bucket-scheduling kernel. The entry
-  // pool size E grows independently of T; for safety we size at
-  // E = max(64, T_max * DNATOK_BPE_ENTRY_FACTOR). W = bits_words.
-  void ensure_workspace(int B, int T_max, int num_merges, int E, int W,
-                        int X) {
-    auto need_2d_int_T = [&](torch::Tensor& t) {
-      if (!t.defined() || t.size(0) < B || t.size(1) < T_max) {
-        int Bh = std::max(B, t.defined() ? static_cast<int>(t.size(0)) : 0);
-        int Th = std::max(T_max, t.defined() ? static_cast<int>(t.size(1)) : 0);
-        t = torch::empty({Bh, Th}, torch::dtype(torch::kInt32).device(torch::kCUDA));
-      }
-    };
-    auto need_2d_int_R = [&](torch::Tensor& t) {
-      if (!t.defined() || t.size(0) < B || t.size(1) < num_merges) {
-        int Bh = std::max(B, t.defined() ? static_cast<int>(t.size(0)) : 0);
-        int Rh = std::max(num_merges, t.defined() ? static_cast<int>(t.size(1)) : 0);
-        t = torch::empty({Bh, Rh}, torch::dtype(torch::kInt32).device(torch::kCUDA));
-      }
-    };
-    auto need_2d_int_E = [&](torch::Tensor& t) {
-      if (!t.defined() || t.size(0) < B || t.size(1) < E) {
-        int Bh = std::max(B, t.defined() ? static_cast<int>(t.size(0)) : 0);
-        int Eh = std::max(E, t.defined() ? static_cast<int>(t.size(1)) : 0);
-        t = torch::empty({Bh, Eh}, torch::dtype(torch::kInt32).device(torch::kCUDA));
-      }
-    };
-    auto need_1d_int = [&](torch::Tensor& t) {
-      if (!t.defined() || t.size(0) < B) {
-        int Bh = std::max(B, t.defined() ? static_cast<int>(t.size(0)) : 0);
-        t = torch::empty({Bh}, torch::dtype(torch::kInt32).device(torch::kCUDA));
-      }
-    };
-    auto need_2d_int_W = [&](torch::Tensor& t) {
-      if (!t.defined() || t.size(0) < B || t.size(1) < W) {
-        int Bh = std::max(B, t.defined() ? static_cast<int>(t.size(0)) : 0);
-        int Wh = std::max(W, t.defined() ? static_cast<int>(t.size(1)) : 0);
-        t = torch::empty({Bh, Wh}, torch::dtype(torch::kInt32).device(torch::kCUDA));
-      }
-    };
-    auto need_2d_int_X = [&](torch::Tensor& t) {
-      if (!t.defined() || t.size(0) < B || t.size(1) < X) {
-        int Bh = std::max(B, t.defined() ? static_cast<int>(t.size(0)) : 0);
-        int Xh = std::max(X, t.defined() ? static_cast<int>(t.size(1)) : 0);
-        t = torch::empty({Bh, Xh}, torch::dtype(torch::kInt32).device(torch::kCUDA));
-      }
-    };
-    need_2d_int_T(ws_tokens_);
-    need_2d_int_T(ws_nxt_);
-    need_2d_int_T(ws_prv_);
-    need_2d_int_R(ws_bucket_h_);
-    need_2d_int_E(ws_entry_pos_);
-    need_2d_int_E(ws_entry_next_);
-    need_1d_int (ws_entry_count_);
-    // Scratch sized to E (entry pool capacity) so the worst-case
-    // bucket-walk in step 3a can always fit. In measured workloads the
-    // largest bucket is ~T/4 (≪ E), but pathological inputs could push
-    // a single bucket to ~3T entries; sizing scratch to E covers them.
-    need_2d_int_E(ws_scratch_);
-    need_1d_int (ws_overflow_);
-    need_2d_int_W(ws_bucket_bits_);
-    need_2d_int_X(ws_excl_bits_);
-    need_1d_int (ws_lengths_out_);
+    ensure_output_workspace(B, out_cols);
+    const int out_stride = static_cast<int>(ws_out_tokens_.size(1));
+
+    // Tier A: Short-Read Warp-Cooperative Direct BPE (T_max <= 256, ANY vocab size!)
+    if (T_max <= 256 && enable_halo_multi_sm_) {
+      launch_warp_direct(d_bytes_ptr, d_offs_ptr, B, has_barriers,
+                         out_stride, d_max_len, zero_tail, stream);
+      return;
+    }
+
+    // Tier B: Unified Warp-Cooperative Halo-Chunk BPE across 48..160+ SMs (ANY vocab size!)
+    if (enable_halo_multi_sm_) {
+      run_warp_halo_multi_sm(slot, d_bytes_ptr, d_offs_ptr, B, T_max,
+                             has_barriers, out_stride, d_gap_cnt, d_max_len,
+                             zero_tail, stream);
+      return;
+    }
+
+    // Single-block ablation fallback (when enable_halo_multi_sm_ == false)
+    const int max_sram_T = supports_sram_8192_ ? 8192 : 4096;
+    if (use_compact_ && T_max <= max_sram_T) {
+      launch_sram_tier(d_bytes_ptr, d_offs_ptr, B, T_max, has_barriers,
+                       ws_out_tokens_.data_ptr<std::int32_t>(),
+                       ws_out_lengths_.data_ptr<std::int32_t>(),
+                       out_stride, d_max_len, zero_tail, stream);
+    } else {
+      run_global_fallback(d_bytes_ptr, d_offs_ptr, B, T_max, has_barriers,
+                          ws_out_tokens_.data_ptr<std::int32_t>(),
+                          ws_out_lengths_.data_ptr<std::int32_t>(),
+                          out_stride, d_max_len, zero_tail, stream);
+    }
   }
 
-  std::int32_t                max_iters_;
-  VocabBuild                  vocab_;
-  std::int32_t*               d_byte_to_id_ = nullptr;
-  std::unique_ptr<PairMap>    map_;
+  void launch_warp_direct(const std::uint8_t* d_bytes_ptr,
+                          const std::int64_t* d_offs_ptr,
+                          int B, bool has_barriers,
+                          int out_stride, std::int32_t* d_max_len,
+                          bool zero_tail, cudaStream_t stream) {
+    const int target_blocks = std::max(1, num_sms_ * 2);
+    const int warps_per_cta = std::clamp((B + target_blocks - 1) / target_blocks, 1, 8);
+    const int num_blocks    = (B + warps_per_cta - 1) / warps_per_cta;
+    const dim3 grid(num_blocks);
+    const dim3 block(warps_per_cta * 32);
 
+    if (use_compact_) {
+      using SmT = WarpBpeSmem<std::uint16_t, std::uint16_t, true, false>;
+      const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
+      bpe_warp_unified_kernel<std::uint16_t, std::uint16_t, true, false>
+          <<<grid, block, smem, stream>>>(
+              d_compact_table_, d_wide_table_, table_shift32_, table_mask_,
+              d_sym_bits_, d_rule_ab_, d_rule_ab32_,
+              d_min_right_rule_, d_min_left_rule_,
+              d_str_table_, str_shift_, str_mask_, d_str_pool_,
+              vocab_.max_operand_len,
+              d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers, B,
+              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+              ws_out_tokens_.data_ptr<std::int32_t>(),
+              ws_out_lengths_.data_ptr<std::int32_t>(),
+              out_stride, d_max_len, zero_tail);
+    } else {
+      using SmT = WarpBpeSmem<std::int32_t, std::uint32_t, false, false>;
+      const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
+      bpe_warp_unified_kernel<std::int32_t, std::uint32_t, false, false>
+          <<<grid, block, smem, stream>>>(
+              d_compact_table_, d_wide_table_, table_shift64_, table_mask_,
+              d_sym_bits_, d_rule_ab_, d_rule_ab32_,
+              d_min_right32_, d_min_left32_,
+              d_str_table_, str_shift_, str_mask_, d_str_pool_,
+              vocab_.max_operand_len,
+              d_bytes_ptr, d_offs_ptr, d_byte_to_id32_, has_barriers, B,
+              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+              ws_out_tokens_.data_ptr<std::int32_t>(),
+              ws_out_lengths_.data_ptr<std::int32_t>(),
+              out_stride, d_max_len, zero_tail);
+    }
+  }
 
+  void run_warp_halo_multi_sm(HostArenaSlot& slot,
+                              const std::uint8_t* d_bytes_ptr,
+                              const std::int64_t* d_offs_ptr,
+                              int B, int T_max, bool has_barriers,
+                              int out_stride,
+                              std::int32_t* d_gap_cnt,
+                              std::int32_t* d_max_len,
+                              bool zero_tail,
+                              cudaStream_t stream) {
+    // Choose (W, HALO) with W + 2*HALO <= 256 so every chunk fits in 1 warp (32 lanes x 8 IPT)!
+    //   - max_operand_len <= 32: HALO = 32, W = 192 (or 128 when B*ceil(T/192) < 2*num_sms_)
+    //   - max_operand_len >  32: HALO = 64, W = 128 (128 + 2*64 = 256, full 64-bp halo for GENA-LM!)
+    const int HALO = (vocab_.max_operand_len <= 32) ? 32 : 64;
+    int W = (HALO == 32) ? 192 : 128;
+    if (HALO == 32 && B * ((T_max + 191) / 192) < num_sms_ * 4) {
+      W = 128;
+    }
+    constexpr int MAX_CHUNK_T = 256;
 
-  // Workspace tensors. Empty-by-default; grown lazily by
-  // ensure_workspace(). Re-used across calls when the shape fits.
-  torch::Tensor ws_tokens_;       // int32 [Bcap, Tcap]
-  torch::Tensor ws_nxt_;          // int32 [Bcap, Tcap]
-  torch::Tensor ws_prv_;          // int32 [Bcap, Tcap]
-  torch::Tensor ws_bucket_h_;     // int32 [Bcap, num_merges]
-  torch::Tensor ws_entry_pos_;    // int32 [Bcap, Ecap]
-  torch::Tensor ws_entry_next_;   // int32 [Bcap, Ecap]
-  torch::Tensor ws_entry_count_;  // int32 [Bcap]
-  torch::Tensor ws_scratch_;      // int32 [Bcap, Tcap]
-  torch::Tensor ws_overflow_;     // int32 [Bcap]
-  torch::Tensor ws_bucket_bits_;  // int32 [Bcap, ceil(num_merges/32)]
-  torch::Tensor ws_excl_bits_;    // int32 [Bcap, ceil(T_max/32)]
-  torch::Tensor ws_lengths_out_;  // int32 [Bcap]
+    std::vector<std::int32_t> h_seq_cstart(B, 0);
+    std::vector<std::int32_t> h_seq_ccount(B, 0);
+    std::vector<std::int32_t> h_c_seq;
+    std::vector<std::int32_t> h_c_Lm;
+    std::vector<std::int32_t> h_c_Rm;
+    const int est_chunks = B * ((T_max + W - 1) / W + 1);
+    h_c_seq.reserve(est_chunks);
+    h_c_Lm.reserve(est_chunks);
+    h_c_Rm.reserve(est_chunks);
+
+    for (int b = 0; b < B; ++b) {
+      const std::int64_t s_off = slot.h_offs[b];
+      const int L = static_cast<int>(slot.h_offs[b + 1] - s_off);
+      h_seq_cstart[b] = static_cast<std::int32_t>(h_c_seq.size());
+      if (L <= 0) {
+        h_seq_ccount[b] = 0;
+        continue;
+      }
+      if (L <= MAX_CHUNK_T) {
+        // Whole sequence fits in a single zero-halo warp!
+        h_seq_ccount[b] = 1;
+        h_c_seq.push_back(b);
+        h_c_Lm.push_back(0);
+        h_c_Rm.push_back(L);
+        continue;
+      }
+
+      // Partition [0, L) into overlapping warp windows, snapping seams to Bit-7 barriers when present!
+      const std::uint8_t* s_ptr = slot.h_bytes + s_off;
+      int core_L = 0;
+      int count_b = 0;
+      while (core_L < L) {
+        int core_R = std::min(L, core_L + W);
+        if (core_R < L && has_barriers) {
+          // Barrier-snapped seam search in [core_R - HALO/2, min(L - 1, core_R + HALO/2)]
+          const int snap_lo = std::max(core_L + 32, core_R - (HALO >> 1));
+          const int snap_hi = std::min(L - 1, core_R + (HALO >> 1));
+          for (int k = snap_lo; k <= snap_hi; ++k) {
+            if ((s_ptr[k - 1] & 0x80u) != 0u) {
+              core_R = k;
+              break;
+            }
+          }
+        }
+        const int left_h  = (core_L > 0 && !(has_barriers && ((s_ptr[core_L - 1] & 0x80u) != 0u))) ? HALO : 0;
+        const int right_h = (core_R < L && !(has_barriers && ((s_ptr[core_R - 1] & 0x80u) != 0u))) ? HALO : 0;
+        int Lm = std::max(0, core_L - left_h);
+        int Rm = std::min(L, core_R + right_h);
+        if (Rm - Lm > MAX_CHUNK_T) {
+          Rm = Lm + MAX_CHUNK_T;
+          core_R = std::min(L, Rm - right_h);
+        }
+        h_c_seq.push_back(b);
+        h_c_Lm.push_back(Lm);
+        h_c_Rm.push_back(Rm);
+        ++count_b;
+        core_L = core_R;
+      }
+      h_seq_ccount[b] = count_b;
+    }
+
+    const int num_chunks = static_cast<int>(h_c_seq.size());
+    if (num_chunks == 0) {
+      if (zero_tail) {
+        ws_out_tokens_.narrow(0, 0, B).narrow(1, 0, out_stride).zero_();
+      }
+      ws_out_lengths_.narrow(0, 0, B).zero_();
+      return;
+    }
+
+    ensure_halo_workspace(B, num_chunks, MAX_CHUNK_T);
+    const int chunk_stride = static_cast<int>(ws_chunk_toks_.size(1));
+
+    // Stage lightweight chunk metadata into persistent mapped host buffer (zero per-call cudaHostAlloc!)
+    const std::size_t meta_elems = static_cast<std::size_t>(2 * B + 3 * num_chunks);
+    ensure_host_meta(meta_elems);
+    std::int32_t* mp = h_halo_meta_pinned_;
+    std::memcpy(mp, h_seq_cstart.data(), B * sizeof(std::int32_t));
+    std::memcpy(mp + B, h_seq_ccount.data(), B * sizeof(std::int32_t));
+    std::memcpy(mp + 2 * B, h_c_seq.data(), num_chunks * sizeof(std::int32_t));
+    std::memcpy(mp + 2 * B + num_chunks, h_c_Lm.data(), num_chunks * sizeof(std::int32_t));
+    std::memcpy(mp + 2 * B + 2 * num_chunks, h_c_Rm.data(), num_chunks * sizeof(std::int32_t));
+
+    std::int32_t* d_mp = nullptr;
+    if (is_integrated_) {
+      d_mp = d_halo_meta_mapped_;
+    } else {
+      DNATOK_CHECK_CUDA(cudaMemcpyAsync(
+          ws_halo_meta_.data_ptr<std::int32_t>(), mp,
+          meta_elems * sizeof(std::int32_t),
+          cudaMemcpyHostToDevice, stream));
+      d_mp = ws_halo_meta_.data_ptr<std::int32_t>();
+    }
+
+    std::int32_t* d_seq_cstart = d_mp;
+    std::int32_t* d_seq_ccount = d_mp + B;
+    std::int32_t* d_c_seq      = d_mp + 2 * B;
+    std::int32_t* d_c_Lm       = d_mp + 2 * B + num_chunks;
+    std::int32_t* d_c_Rm       = d_mp + 2 * B + 2 * num_chunks;
+
+    // Phase 1: Dynamic warps_per_cta spreads small chunk grids across ALL SMs (48 to 160+ SMs)!
+    const int target_blocks = std::max(1, num_sms_ * 3);
+    const int warps_per_cta = std::clamp((num_chunks + target_blocks - 1) / target_blocks, 1, 8);
+    const int num_blocks    = (num_chunks + warps_per_cta - 1) / warps_per_cta;
+    const dim3 grid(num_blocks);
+    const dim3 block(warps_per_cta * 32);
+
+    if (use_compact_) {
+      using SmT = WarpBpeSmem<std::uint16_t, std::uint16_t, true, true>;
+      const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
+      bpe_warp_unified_kernel<std::uint16_t, std::uint16_t, true, true>
+          <<<grid, block, smem, stream>>>(
+              d_compact_table_, d_wide_table_, table_shift32_, table_mask_,
+              d_sym_bits_, d_rule_ab_, d_rule_ab32_,
+              d_min_right_rule_, d_min_left_rule_,
+              d_str_table_, str_shift_, str_mask_, d_str_pool_,
+              vocab_.max_operand_len,
+              d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers, num_chunks,
+              d_c_seq, d_c_Lm, d_c_Rm,
+              ws_chunk_sb_.data_ptr<std::int32_t>(),
+              ws_chunk_eb_.data_ptr<std::int32_t>(),
+              ws_chunk_toks_.data_ptr<std::int32_t>(),
+              ws_chunk_counts_.data_ptr<std::int32_t>(),
+              chunk_stride, nullptr, nullptr, 0, nullptr, false);
+    } else {
+      using SmT = WarpBpeSmem<std::int32_t, std::uint32_t, false, true>;
+      const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
+      bpe_warp_unified_kernel<std::int32_t, std::uint32_t, false, true>
+          <<<grid, block, smem, stream>>>(
+              d_compact_table_, d_wide_table_, table_shift64_, table_mask_,
+              d_sym_bits_, d_rule_ab_, d_rule_ab32_,
+              d_min_right32_, d_min_left32_,
+              d_str_table_, str_shift_, str_mask_, d_str_pool_,
+              vocab_.max_operand_len,
+              d_bytes_ptr, d_offs_ptr, d_byte_to_id32_, has_barriers, num_chunks,
+              d_c_seq, d_c_Lm, d_c_Rm,
+              ws_chunk_sb_.data_ptr<std::int32_t>(),
+              ws_chunk_eb_.data_ptr<std::int32_t>(),
+              ws_chunk_toks_.data_ptr<std::int32_t>(),
+              ws_chunk_counts_.data_ptr<std::int32_t>(),
+              chunk_stride, nullptr, nullptr, 0, nullptr, false);
+    }
+
+    // Fast 256-thread GPU seam stitch across all B sequences
+    bpe_halo_stitch_fast_kernel<<<dim3(B), dim3(DNATOK_BLOCK_SIZE), 0, stream>>>(
+        d_offs_ptr, d_seq_cstart, d_seq_ccount,
+        ws_chunk_sb_.data_ptr<std::int32_t>(),
+        ws_chunk_eb_.data_ptr<std::int32_t>(),
+        ws_chunk_toks_.data_ptr<std::int32_t>(),
+        ws_chunk_counts_.data_ptr<std::int32_t>(),
+        chunk_stride,
+        ws_out_tokens_.data_ptr<std::int32_t>(),
+        ws_out_lengths_.data_ptr<std::int32_t>(),
+        out_stride,
+        d_gap_cnt,
+        d_max_len,
+        zero_tail);
+
+    // Zero-Host-Sync Unconditional On-Device Phase-2 Re-Solver!
+    ensure_global_workspace(B, std::max(1, T_max));
+    const int ws_stride = static_cast<int>(ws_g_tk_.size(1));
+    bpe_phase2_reconcile_device_kernel<<<dim3(B), dim3(DNATOK_BLOCK_SIZE), 0, stream>>>(
+        d_gap_cnt,
+        d_wide_table_, table_shift64_, table_mask_, d_sym_bits_,
+        d_bytes_ptr, d_offs_ptr, d_byte_to_id32_, has_barriers,
+        d_seq_cstart, d_seq_ccount,
+        ws_chunk_sb_.data_ptr<std::int32_t>(),
+        ws_chunk_eb_.data_ptr<std::int32_t>(),
+        ws_chunk_toks_.data_ptr<std::int32_t>(),
+        ws_chunk_counts_.data_ptr<std::int32_t>(),
+        chunk_stride,
+        ws_g_tk_.data_ptr<std::int32_t>(),
+        ws_g_nx_.data_ptr<std::int32_t>(),
+        ws_g_pv_.data_ptr<std::int32_t>(),
+        reinterpret_cast<std::uint32_t*>(ws_g_rk_.data_ptr<std::int32_t>()),
+        ws_g_nt_.data_ptr<std::int32_t>(),
+        ws_g_fired_.data_ptr<std::uint8_t>(),
+        ws_stride,
+        ws_out_tokens_.data_ptr<std::int32_t>(),
+        ws_out_lengths_.data_ptr<std::int32_t>(),
+        out_stride,
+        d_max_len,
+        zero_tail);
+  }
+
+  void launch_sram_tier(const std::uint8_t* d_bytes_ptr,
+                        const std::int64_t* d_offs_ptr,
+                        int B, int T_max, bool has_barriers,
+                        std::int32_t* d_out_toks,
+                        std::int32_t* d_out_lens,
+                        int out_stride,
+                        std::int32_t* d_max_len,
+                        bool zero_tail,
+                        cudaStream_t stream) {
+    dim3 grid(B);
+    dim3 block(DNATOK_BLOCK_SIZE);
+    if (T_max <= 512) {
+      constexpr int smem = 11 * 512 + 256;
+      bpe_sram_v2_kernel<2, 1><<<grid, block, smem, stream>>>(
+          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
+          d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
+    } else if (T_max <= 1024) {
+      constexpr int smem = 11 * 1024 + 256;
+      bpe_sram_v2_kernel<4, 2><<<grid, block, smem, stream>>>(
+          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
+          d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
+    } else if (T_max <= 2048) {
+      constexpr int smem = 11 * 2048 + 256;
+      bpe_sram_v2_kernel<8, 3><<<grid, block, smem, stream>>>(
+          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
+          d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
+    } else if (T_max <= 4096) {
+      constexpr int smem = 11 * 4096 + 256;
+      bpe_sram_v2_kernel<16, 4><<<grid, block, smem, stream>>>(
+          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
+          d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
+    } else {
+      constexpr int smem = 11 * 8192 + 256;
+      bpe_sram_v2_kernel<32, 5><<<grid, block, smem, stream>>>(
+          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
+          d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
+    }
+  }
+
+  void run_global_fallback(const std::uint8_t* d_bytes_ptr,
+                           const std::int64_t* d_offs_ptr,
+                           int B, int T_max, bool has_barriers,
+                           std::int32_t* d_out_toks,
+                           std::int32_t* d_out_lens,
+                           int out_stride,
+                           std::int32_t* d_max_len,
+                           bool zero_tail,
+                           cudaStream_t stream) {
+    const int ws_T = std::max(1, T_max);
+    ensure_global_workspace(B, ws_T);
+    const int ws_stride = static_cast<int>(ws_g_tk_.size(1));
+    bpe_global_v2_kernel<<<dim3(B), dim3(DNATOK_BLOCK_SIZE), 0, stream>>>(
+        d_wide_table_, table_shift64_, table_mask_, d_sym_bits_,
+        d_bytes_ptr, d_offs_ptr, d_byte_to_id32_, has_barriers,
+        ws_g_tk_.data_ptr<std::int32_t>(),
+        ws_g_nx_.data_ptr<std::int32_t>(),
+        ws_g_pv_.data_ptr<std::int32_t>(),
+        reinterpret_cast<std::uint32_t*>(ws_g_rk_.data_ptr<std::int32_t>()),
+        ws_g_nt_.data_ptr<std::int32_t>(),
+        ws_g_fired_.data_ptr<std::uint8_t>(),
+        d_out_toks, d_out_lens, ws_stride, out_stride, d_max_len, zero_tail);
+  }
+
+  void ensure_scalar_workspace() {
+    if (!ws_dev_scalars_.defined()) {
+      ws_dev_scalars_ = torch::zeros(
+          {16}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, device_id_));
+    }
+  }
+
+  void ensure_host_meta(std::size_t need_elems) {
+    if (need_elems <= halo_meta_cap_ && h_halo_meta_pinned_ != nullptr) return;
+    if (h_halo_meta_pinned_) {
+      cudaFreeHost(h_halo_meta_pinned_);
+      h_halo_meta_pinned_ = nullptr;
+      d_halo_meta_mapped_ = nullptr;
+    }
+    std::size_t cap = std::max<std::size_t>(need_elems + 256, 4096);
+    DNATOK_CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&h_halo_meta_pinned_),
+                                    cap * sizeof(std::int32_t),
+                                    cudaHostAllocMapped));
+    DNATOK_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_halo_meta_mapped_),
+                                               h_halo_meta_pinned_, 0));
+    halo_meta_cap_ = cap;
+  }
+
+  void ensure_discrete_input(std::int64_t total_bytes, int offs_elems) {
+    auto u8_opts  = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id_);
+    auto i64_opts = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA, device_id_);
+    const std::int64_t need_b = std::max<std::int64_t>(1, total_bytes);
+    if (!ws_dev_bytes_.defined() || ws_dev_bytes_.size(0) < need_b) {
+      ws_dev_bytes_ = torch::empty({need_b}, u8_opts);
+    }
+    if (!ws_dev_offs_.defined() || ws_dev_offs_.size(0) < offs_elems) {
+      ws_dev_offs_ = torch::empty({offs_elems}, i64_opts);
+    }
+  }
+
+  void ensure_output_workspace(int B, int T_cols) {
+    auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, device_id_);
+    const std::int64_t need_elems = static_cast<std::int64_t>(B) * T_cols;
+    bool realloc_out = !ws_out_tokens_.defined() ||
+                       ws_out_tokens_.size(0) < B ||
+                       ws_out_tokens_.size(1) < T_cols;
+    if (!realloc_out && ws_out_tokens_.numel() > std::max<std::int64_t>(16LL << 20, need_elems * 16)) {
+      realloc_out = true;
+    }
+    if (realloc_out) {
+      const int Bh = ws_out_tokens_.defined() && ws_out_tokens_.numel() <= need_elems * 16
+                         ? std::max(B, static_cast<int>(ws_out_tokens_.size(0)))
+                         : B;
+      const int Th = ws_out_tokens_.defined() && ws_out_tokens_.numel() <= need_elems * 16
+                         ? std::max(T_cols, static_cast<int>(ws_out_tokens_.size(1)))
+                         : T_cols;
+      ws_out_tokens_ = torch::empty({Bh, Th}, i32_opts);
+    }
+    if (!ws_out_lengths_.defined() || ws_out_lengths_.size(0) < B) {
+      ws_out_lengths_ = torch::empty({std::max(B, 64)}, i32_opts);
+    }
+  }
+
+  void ensure_halo_workspace(int B, int num_chunks, int max_chunk_T) {
+    auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, device_id_);
+    const int meta_need = 2 * B + 3 * num_chunks + 1;
+    if (!is_integrated_ && (!ws_halo_meta_.defined() || ws_halo_meta_.size(0) < meta_need)) {
+      ws_halo_meta_ = torch::empty({meta_need + 256}, i32_opts);
+    }
+    if (!ws_chunk_toks_.defined() ||
+        ws_chunk_toks_.size(0) < num_chunks ||
+        ws_chunk_toks_.size(1) < max_chunk_T) {
+      const int Ch = std::max(num_chunks, ws_chunk_toks_.defined() ? static_cast<int>(ws_chunk_toks_.size(0)) : 0);
+      const int Th = std::max(max_chunk_T, ws_chunk_toks_.defined() ? static_cast<int>(ws_chunk_toks_.size(1)) : 0);
+      ws_chunk_sb_   = torch::empty({Ch, Th}, i32_opts);
+      ws_chunk_eb_   = torch::empty({Ch, Th}, i32_opts);
+      ws_chunk_toks_ = torch::empty({Ch, Th}, i32_opts);
+    }
+    if (!ws_chunk_counts_.defined() || ws_chunk_counts_.size(0) < num_chunks) {
+      ws_chunk_counts_ = torch::empty({std::max(num_chunks, 128)}, i32_opts);
+    }
+  }
+
+  void ensure_global_workspace(int B, int T_cols) {
+    auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, device_id_);
+    auto u8_opts  = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id_);
+    if (!ws_g_tk_.defined() || ws_g_tk_.size(0) < B || ws_g_tk_.size(1) < T_cols) {
+      ws_g_tk_    = torch::empty({B, T_cols}, i32_opts);
+      ws_g_nx_    = torch::empty({B, T_cols}, i32_opts);
+      ws_g_pv_    = torch::empty({B, T_cols}, i32_opts);
+      ws_g_rk_    = torch::empty({B, T_cols}, i32_opts);
+      ws_g_nt_    = torch::empty({B, T_cols}, i32_opts);
+      ws_g_fired_ = torch::empty({B, T_cols}, u8_opts);
+    }
+  }
+
+  int           device_id_            = 0;
+  bool          is_integrated_        = false;
+  int           num_sms_              = 1;
+  int           max_optin_smem_       = 49152;
+  bool          supports_sram_8192_   = false;
+  bool          use_compact_          = true;
+  int           num_merges_           = 0;
+  std::int32_t  max_iters_            = 1024;
+  bool          enable_halo_multi_sm_ = true;
+
+  bool                  pipeline_configured_ = false;
+  std::vector<NormOp>   norm_ops_;
+  int                   pretok_mode_         = PRETOK_NONE;
+  std::uint8_t          pretok_delim_        = 0;
+  std::int64_t          pad_id_              = 0;
+  torch::Tensor         remap_cuda_;
+
+  VocabBuild    vocab_;
+
+  std::int32_t*  d_byte_to_id32_   = nullptr;
+  std::uint16_t* d_byte_to_id16_   = nullptr;
+  std::uint32_t* d_sym_bits_       = nullptr;
+  std::uint64_t* d_compact_table_  = nullptr;
+  MergeSlot128*  d_wide_table_     = nullptr;
+  std::uint32_t* d_rule_ab_        = nullptr;
+  std::uint16_t* d_min_right_rule_ = nullptr;
+  std::uint16_t* d_min_left_rule_  = nullptr;
+  std::uint64_t* d_rule_ab32_      = nullptr;
+  std::uint32_t* d_min_right32_    = nullptr;
+  std::uint32_t* d_min_left32_     = nullptr;
+  SubstrSlot*    d_str_table_      = nullptr;
+  std::uint8_t*  d_str_pool_       = nullptr;
+
+  std::uint32_t  table_mask_       = 0;
+  std::uint32_t  table_shift32_    = 0;
+  std::uint32_t  table_shift64_    = 0;
+  std::uint32_t  str_mask_         = 0;
+  std::uint32_t  str_shift_        = 0;
+
+  HostArenaSlot  ring_[4];
+  std::uint64_t  ring_cursor_      = 0;
+  std::vector<std::vector<std::uint8_t>> staged_rows_;
+
+  std::int32_t*  h_halo_meta_pinned_ = nullptr;
+  std::int32_t*  d_halo_meta_mapped_ = nullptr;
+  std::size_t    halo_meta_cap_      = 0;
+
+  torch::Tensor  ws_dev_scalars_;
+  torch::Tensor  ws_dev_bytes_;
+  torch::Tensor  ws_dev_offs_;
+  torch::Tensor  ws_out_tokens_;
+  torch::Tensor  ws_out_lengths_;
+
+  torch::Tensor  ws_halo_meta_;
+  torch::Tensor  ws_chunk_sb_;
+  torch::Tensor  ws_chunk_eb_;
+  torch::Tensor  ws_chunk_toks_;
+  torch::Tensor  ws_chunk_counts_;
+
+  torch::Tensor  ws_g_tk_;
+  torch::Tensor  ws_g_nx_;
+  torch::Tensor  ws_g_pv_;
+  torch::Tensor  ws_g_rk_;
+  torch::Tensor  ws_g_nt_;
+  torch::Tensor  ws_g_fired_;
 };
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.doc() = "DNA-specialised GPU BPE — HF Algorithm-1, global-memory working buffer";
+  m.doc() = "DNAtok GPU-native exact BPE (Warp-Cooperative Halo-Chunk BPE, Bit-7 In-Band Barriers, C++ PyUnicode_IS_ASCII Zero-Copy)";
   pybind11::class_<DNATokBPE>(m, "DNATokBPE")
-    .def(pybind11::init<const std::string&, std::vector<std::int32_t>, std::int32_t>(),
-         pybind11::arg("merges_path"),
-         pybind11::arg("byte_to_id_lut"),
-         pybind11::arg("max_iters") = 1024)
-    .def("vocab_size", &DNATokBPE::vocab_size)
-    .def("id_to_token", &DNATokBPE::id_to_token)
-    .def("tokenize_batch", &DNATokBPE::tokenize_batch,
-         pybind11::arg("texts"),
-         "Encode a batch of byte strings. Returns "
-         "(ids[B,T_max] int32 cuda, lengths[B] int32 cuda).");
+      .def(pybind11::init<const std::string&, std::vector<std::int32_t>, std::int32_t>(),
+           pybind11::arg("merges_path"),
+           pybind11::arg("byte_to_id_lut"),
+           pybind11::arg("max_iters") = 1024)
+      .def("vocab_size", &DNATokBPE::vocab_size)
+      .def("id_to_token", &DNATokBPE::id_to_token)
+      .def("set_halo_multi_sm", &DNATokBPE::set_halo_multi_sm, pybind11::arg("enabled"))
+      .def("configure_pipeline", &DNATokBPE::configure_pipeline,
+           pybind11::arg("norm_spec"),
+           pybind11::arg("pretok_mode"),
+           pybind11::arg("pretok_delim_byte"),
+           pybind11::arg("remap_cpu"),
+           pybind11::arg("pad_id"))
+      .def("encode_py_batch", &DNATokBPE::encode_py_batch,
+           pybind11::arg("py_seqs"),
+           pybind11::arg("left_pad") = false,
+           pybind11::arg("fixed_max_cols") = 0)
+      .def("tokenize_batch", &DNATokBPE::tokenize_batch,
+           pybind11::arg("texts"),
+           "Encode a batch of byte strings. Returns "
+           "(ids[B,T_max] int32 cuda, lengths[B] int32 cuda).");
 }

@@ -1,89 +1,21 @@
-# DNAtok biological case studies
+# DNAtok v2 Biological Case Studies & Production Benchmarks
 
-Three end-to-end pipelines that exercise DNAtok on published genomic
-foundation models against public ground-truth. Each reproduces a
-published analysis at minutes-scale instead of hours-scale, with
-token IDs bit-identical to Hugging Face's reference implementation.
+Five end-to-end genomic pipelines evaluating **DNAtok v2** (`DNATok.from_tokenizer(tok)` + `encode_batch_to_device(batch, device="cuda")`) on real public reference sequences (`GRCh38`), `ClinVar` variants, and `ENCODE` ChIP-seq coordinates across all three genomic foundation model tokenization regimes.
 
-**We make no new biology claims.** We make existing biology
-practical to run.
+**Design invariants:**
+- **100% bit-exactness & logit parity:** Every script verifies `0` token-ID and `attention_mask` mismatches against upstream tokenizers (`>= 1,000` sequences per run) and verifies downstream `torch.allclose` model output parity.
+- **Symmetric 100%-dataset accounting:** Both baselines and `DNAtok v2` process the exact same sequences and retain full output shards without scratch-buffer overwrite shortcuts or partial-shard extrapolation.
+- **Isolated Rayon thread pools:** Multi-threaded Hugging Face Rust comparisons (`hf_t1`, `hf_t8`, `hf_t16`) execute in isolated subprocesses so one-time Rayon pool initialization never leaks across runs.
+- **Production baselines included:** Pipeline 04 benchmarks synchronous (`num_workers=0`), producer-consumer pipelined, and spawned multi-worker `PyTorch DataLoader(num_workers=4, pin_memory=True)` execution alongside in-process 20 Hz NVML GPU power/energy (`J/Mbp`) telemetry.
 
-| Pipeline | Model | Tokenisation | Public ground truth | Role in the paper |
-|---|---|---|---|---|
-| `01_evo2_clinvar_variants` | Evo2-1b (Arc Inst., Nature 2026) | Single-nucleotide | ClinVar pathogenic/benign SNVs | **Headline:** modern base-level FM where the bottleneck is severest |
-| `02_ntv3_chr21_regulatory` | NTv3-650M-131kb (InstaDeepAI, Dec 2025) | Single-nucleotide | Chr21 regulatory annotation @ 131 kbp context | **Headline:** modern base-level FM at long context |
-| `03_dnabert2_encode_ctcf` | DNABERT-2 (Zhihan Zhou et al., 2023) | BPE | ENCODE GM12878 CTCF ChIP-seq | **Compatibility:** the same Docker image, same one-line invocation, works on a BERT-era BPE model |
+| Pipeline | Representative Models | Tokenization Regime | Public Dataset |
+| :--- | :--- | :--- | :--- |
+| `01_evo2_clinvar_variants` | Evo 2 (1B / 7B, Arc Institute, *Nature* 2026) | Single-nucleotide (`vortex` byte-level) | ClinVar chr17 pathogenic & benign SNVs (paired 4 kbp ref/alt windows) |
+| `02_ntv3_chr21_regulatory` | NTv3-8M / 100M / 650M (InstaDeep, 2025) | Single-nucleotide (`PreTrainedTokenizer`) | GRCh38 chr21 chromosome tiling |
+| `03_dnabert2_encode_ctcf` | DNABERT-2 (117M pretrained MosaicBERT ALiBi) | Subword BPE (`4,096` vocab, `CUDA_BPE_v2`) | ENCODE GM12878 CTCF ChIP-seq peaks + matched controls |
+| `04_sustained_throughput` | All 16 SOTA GFM families (2023–2026) | 1-nt, fixed-stride $k=6$, subword BPE | Sustained sequential, pipelined, & `DataLoader(num_workers=4)` inference + NVML energy |
+| `05_pretokenize_phase` | All 16 SOTA GFM families (2023–2026) | 1-nt, fixed-stride $k=6$, subword BPE | Full-dataset shard materialization across GRCh38 chr21 |
 
-## The paper's argument
+## Supported Hardware & Container Runtime
 
-Genomic foundation model tokenisation has evolved across three
-generations:
-
-1. **K-mer (2023):** NTv2 — 6-mer tokens, vocab ~4096, low
-   throughput need.
-2. **BPE (2023–24):** DNABERT-2, GENA-LM, METAGENE-1 — sub-word
-   tokens, vocab ~30 k, moderate throughput need.
-3. **Single-base (2025–26):** NTv3, Evo2 — one token per nucleotide,
-   vocab ~11, 1 Mbp contexts, maximum throughput need.
-
-The newest models move to single-base tokenisation because biology
-lives at base resolution — variant effects, splice sites, modifications,
-regulatory motifs. But single-base tokenisation is also the
-worst case for throughput: more tokens per base, more contexts to
-process, more CPU work. DNAtok addresses this.
-
-The three case studies cover all three generations:
-- **Evo2 (1)** and **NTv3 (2)** demonstrate the modern single-base
-  regime — the headline numbers.
-- **DNABERT-2 (3)** demonstrates the BERT-era BPE regime — proof that
-  DNAtok is plug-and-play and not a single-model trick.
-
-## Common design principles
-
-- **No new biology.** We score existing labelled data; we do not claim
-  new findings.
-- **No new training.** All three models are loaded from their official
-  Hugging Face checkpoints; weights are unchanged.
-- **Bit-identical correctness check** at the start of each pipeline:
-  for the first 1,000 inputs, assert `DNAtok IDs == HF IDs`, and
-  assert downstream model logits match HF to floating-point tolerance.
-- **Public data only.** Each script downloads its inputs if absent.
-- **One-command reproduction** inside the Docker image.
-
-## Running
-
-From inside the Docker image (see `../docker/`):
-
-```bash
-# Pull the image
-docker pull ghcr.io/[org]/dnatok:v1.0
-
-# Run any pipeline
-docker run --gpus all -v $(pwd)/results:/work/results dnatok:v1.0 \
-    bash bio_examples/01_evo2_clinvar_variants/run.sh
-```
-
-Each pipeline writes:
-- `results/<pipeline>/hf_timing.json` — HF reference timing.
-- `results/<pipeline>/dnatok_timing.json` — DNAtok timing.
-- `results/<pipeline>/correctness.json` — bit-identical IDs +
-  downstream-logit FP-tolerance check.
-- `results/<pipeline>/output.{npz,bed,tsv}` — biological output (per
-  pipeline).
-
-## On hardware
-
-Each pipeline runs on the same Docker image, on:
-- NVIDIA GB10 (consumer; Blackwell sm_121).
-- NVIDIA V100 (legacy HPC; Volta sm_70).
-- NVIDIA A100 80GB (current HPC; Ampere sm_80).
-- NVIDIA H200 (latest HPC; Hopper sm_90).
-
-The kernel JIT-compiles for the host architecture on first use.
-
-## Validation gate (separate from the three case studies)
-
-`../tests/test_gputok_bpe_backend.py` runs a 2,242-input adversarial
-correctness gate (homopolymers, all-N, Unicode-edge, CGTT counter-
-example, partial-tail k-mer) plus a 400-input variable-length k-mer
-gate. Both gates run inside the Docker image as part of CI.
+`DNAtok v2` runs inside the official NGC PyTorch 25.11 container (`docker/Dockerfile` and `docker/dnatok.def`, repository `https://github.com/eniktab/DNAtok`) across NVIDIA Ampere (`A100`, `sm_80`), Hopper (`H100`/`H200`, `sm_90`), and Grace Blackwell (`GB10`/`B200`, `sm_100`/`sm_120`/`sm_121`). `dnatok_bpe.cu` compiles directly against standard CUDA Toolkit `<cub/cub.cuh>` headers with zero external `cuCollections` build dependency.

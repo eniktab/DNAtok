@@ -227,16 +227,38 @@ def test_empty_batch():
         helper.encode_batch_to_ids([])
 
 
-def test_variable_length_raises_error():
-    """Test that variable-length sequences raise an error."""
+def test_variable_length_char_level_handled():
+    """Variable-length char-level inputs are right-padded to the batch max.
+
+    Updated from the pre-NTv3/Evo2 era when char-level required equal length.
+    The variable-length path now produces bit-identical IDs to per-sequence
+    HF tokenisation, padded with ``id_pad`` on the configured side."""
     tok = SimpleCharTokenizer()
     embedder = RecordingEmbedder(tok)
     helper = DNATok(embedder)
     helper.discover()
-    
+
     seqs = ["ACGT", "ACGTACGT"]  # Different lengths
-    with pytest.raises(ValueError, match="equal length"):
-        helper.encode_batch_to_ids(seqs)
+    ids = helper.encode_batch_to_ids(seqs)
+    assert ids.shape[0] == 2
+    assert ids.shape[1] == 8  # max(len(seqs))
+
+    pad_id = int(helper.id_pad)
+    side = helper.padding_side
+    rows = ids.tolist()
+    expected = [tok.encode(s) for s in seqs]
+    for i, (row, exp) in enumerate(zip(rows, expected)):
+        if side == "left":
+            j = 0
+            while j < len(row) and row[j] == pad_id:
+                j += 1
+            valid = row[j:]
+        else:
+            j = len(row)
+            while j > 0 and row[j - 1] == pad_id:
+                j -= 1
+            valid = row[:j]
+        assert valid == list(exp), f"seq[{i}]: got {valid}, want {list(exp)}"
 
 
 def test_large_batch_correctness():

@@ -284,14 +284,34 @@ def _process_in_chunks(seqs: List[str], chunk: int, fn) -> None:
         fn(seqs[i : i + chunk])
 
 
-def _time_total(fn: Callable[[], None], warmup: int, iters: int) -> Dict[str, float]:
-    """Run fn `iters` times after `warmup` warmups; return p50/p25/p75 (ms)."""
+def _time_total(fn: Callable[[], None], warmup: int, iters: int,
+                 target_total_s: float = 20.0,
+                 min_iters: int = 3, max_iters: Optional[int] = None) -> Dict[str, float]:
+    """Run fn after warmups; return p50/p25/p75 (ms).
+
+    Adaptive: after the first warmup call we estimate per-call time and
+    rescale `iters` so the cell takes roughly `target_total_s` seconds.
+    `iters` from the caller becomes the upper bound. This keeps long-read
+    cells (10+ sec/call) from taking 10+ minutes each while still
+    getting 30 iters on short fast cells.
+    """
+    if max_iters is None:
+        max_iters = iters
     torch.cuda.synchronize()
-    for _ in range(warmup):
+    # First warmup also serves as the probe.
+    t_probe = time.perf_counter()
+    fn()
+    torch.cuda.synchronize()
+    per_call_s = max(time.perf_counter() - t_probe, 1e-6)
+    # Adapt iters: target_total_s / per_call_s, bounded by [min_iters, max_iters].
+    adapted = int(target_total_s / per_call_s)
+    iters_eff = max(min_iters, min(max_iters, adapted))
+    # Run remaining warmups (the probe counted as warmup #1).
+    for _ in range(max(0, warmup - 1)):
         fn()
     torch.cuda.synchronize()
     times: List[float] = []
-    for _ in range(iters):
+    for _ in range(iters_eff):
         t0 = time.perf_counter()
         fn()
         torch.cuda.synchronize()
@@ -598,6 +618,9 @@ def main() -> int:
 
     # Run.
     all_results: List[TrialResult] = []
+    csv_path = out_dir / "bench.csv"
+    csv_file = None
+    csv_writer = None
     for model_name in available:
         log(f"\n=== {model_name} ===")
         for scenario_name, (sc, seqs) in workloads.items():
@@ -618,13 +641,21 @@ def main() -> int:
                     f"{mem}  cold={r.cold_start_ms:>7.1f}ms")
             all_results.extend(res)
 
-    # Persist CSV + JSON.
-    csv_path = out_dir / "bench.csv"
-    with open(csv_path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(asdict(all_results[0]).keys()))
-        w.writeheader()
-        for r in all_results:
-            w.writerow(asdict(r))
+            # Append-flush after each model-scenario so a mid-run abort
+            # still preserves what we measured. (Originally we only wrote
+            # at the very end, which lost everything on SSH drops.)
+            if res:
+                if csv_writer is None:
+                    csv_file = open(csv_path, "w", newline="")
+                    csv_writer = csv.DictWriter(
+                        csv_file, fieldnames=list(asdict(res[0]).keys()))
+                    csv_writer.writeheader()
+                for r in res:
+                    csv_writer.writerow(asdict(r))
+                csv_file.flush()
+
+    if csv_file is not None:
+        csv_file.close()
     log(f"\nWrote {csv_path}")
 
     json_path = out_dir / "bench.json"

@@ -260,3 +260,25 @@ bin/
 logs/
 .remember/
 .claude/
+
+# Local caches, build dirs, datasets, and Overleaf / review working archives
+.dnatok_cache/
+.pydeps/
+.torch-extensions/
+.torch_extensions*/
+_attic/
+deprecated/
+gadi_staging*/
+DNAtok_*
+overleaf_pkg*/
+data/
+bio_examples/_data/
+scripts/
+
+# Cluster-specific PBS / shell wrappers (reproducibility ships via Python suite & Docker)
+benchmarks/*.pbs
+benchmarks/*h200*.sh
+benchmarks/*a100*.sh
+benchmarks/*gb10*.sh
+benchmarks/keep_gpu_busy.sh
+benchmarks/RERUN_README.md

@@ -1,0 +1,39 @@
+# HPC Model Configuration (Validated against actual Gadi filesystem)
+# Global Flags
+enforce_offline: true
+
+# Evo2 Models
+evo2_1b_base: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--arcinstitute--evo2_1b_base/snapshots/2279e1df422c991037470302360edd40d0d2ea1e"
+evo2_7b: "/g/data/te53/en9803/data/scratch/hf-cache/models/evo2_7b"
+evo2_40b: "/g/data/te53/en9803/data/scratch/hf-cache/evo2_40b.pt"
+
+# HyenaDNA Models (Native Preference)
+hyenadna-tiny-1k-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--LongSafari--hyenadna-tiny-1k-seqlen/snapshots/eed1f6737819a3f79b415a42fb1911fa61ef33e9"
+LongSafari/hyenadna-tiny-1k-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--LongSafari--hyenadna-tiny-1k-seqlen/snapshots/eed1f6737819a3f79b415a42fb1911fa61ef33e9"
+
+hyenadna-small-32k-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--LongSafari--hyenadna-small-32k-seqlen/snapshots/4eb9a9db89265ccac52f27bac06ec48252e40b2f"
+LongSafari/hyenadna-small-32k-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--LongSafari--hyenadna-small-32k-seqlen/snapshots/4eb9a9db89265ccac52f27bac06ec48252e40b2f"
+
+hyenadna-large-1m-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--LongSafari--hyenadna-large-1m-seqlen/snapshots/bf15705b2037667c89fbc6aa4126ead6da403bf3"
+LongSafari/hyenadna-large-1m-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--LongSafari--hyenadna-large-1m-seqlen/snapshots/bf15705b2037667c89fbc6aa4126ead6da403bf3"
+
+hyenadna-medium-450k-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/models--LongSafari--hyenadna-medium-450k-seqlen/snapshots/820fe013ec58c0f87f8caba21af0c48fdc8d0ddd"
+LongSafari/hyenadna-medium-450k-seqlen: "/g/data/te53/en9803/data/scratch/hf-cache/models--LongSafari--hyenadna-medium-450k-seqlen/snapshots/820fe013ec58c0f87f8caba21af0c48fdc8d0ddd"
+
+# Legacy HF Wrappers (Fallback)
+hyenadna-small-32k-seqlen-hf: "/g/data/te53/en9803/data/scratch/hf-cache/models--LongSafari--hyenadna-small-32k-seqlen-hf/snapshots/8fe770c78eb13fe33bf81501612faeddf4d6f331"
+LongSafari/hyenadna-small-32k-seqlen-hf: "/g/data/te53/en9803/data/scratch/hf-cache/models--LongSafari--hyenadna-small-32k-seqlen-hf/snapshots/8fe770c78eb13fe33bf81501612faeddf4d6f331"
+hyenadna-large-1m-seqlen-hf: "/g/data/te53/en9803/data/scratch/hf-cache/models--LongSafari--hyenadna-large-1m-seqlen-hf/snapshots/0a629abf9c7f85b4ec9aa6a1aefa3adcf1907446"
+LongSafari/hyenadna-large-1m-seqlen-hf: "/g/data/te53/en9803/data/scratch/hf-cache/models--LongSafari--hyenadna-large-1m-seqlen-hf/snapshots/0a629abf9c7f85b4ec9aa6a1aefa3adcf1907446"
+
+# Nucleotide Transformer Models (v2)
+nucleotide-transformer-2.5b-1000g: "/g/data/te53/en9803/data/scratch/hf-cache/models/nucleotide-transformer-2.5b-1000g"
+InstaDeepAI/nucleotide-transformer-2.5b-1000g: "/g/data/te53/en9803/data/scratch/hf-cache/models/nucleotide-transformer-2.5b-1000g"
+
+# Nucleotide Transformer Models (v3)
+NTv3_100M_pre: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--InstaDeepAI--NTv3_100M_pre/snapshots/a42246ce3c75e617a651a02acfb441f421748d92"
+InstaDeepAI/NTv3_100M_pre: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--InstaDeepAI--NTv3_100M_pre/snapshots/a42246ce3c75e617a651a02acfb441f421748d92"
+NTv3_8M_pre: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--InstaDeepAI--NTv3_8M_pre/snapshots/2004a1c7897d26b01a2cfcfadc0a9629745c3570"
+InstaDeepAI/NTv3_8M_pre: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--InstaDeepAI--NTv3_8M_pre/snapshots/2004a1c7897d26b01a2cfcfadc0a9629745c3570"
+InstaDeepAI/NTv3_650M_post: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--InstaDeepAI--NTv3_650M_post/snapshots/3bdc98f0e7a294eb69ea6b52fca96501a44912dc"
+InstaDeepAI/NTv3_100M_post: "/g/data/te53/en9803/data/scratch/hf-cache/hub/models--InstaDeepAI--NTv3_100M_post/snapshots/4ea6766b071d77490a3d222541ff935a55cb04f0"

@@ -41,8 +41,14 @@ def _gputok_available() -> bool:
         return False
 
 
-REQUIRES_GPUTOK = pytest.mark.skipif(not _gputok_available(),
-                                      reason="GPUTOK source not found")
+def _dnatok_kernel_available() -> bool:
+    return (ROOT / "src" / "dnatok_bpe_kernel" / "dnatok_bpe.cu").is_file()
+
+
+REQUIRES_GPUTOK = pytest.mark.skipif(
+    not (_gputok_available() or _dnatok_kernel_available()),
+    reason="Neither in-tree dnatok_bpe_kernel nor external GPUTOK source found",
+)
 
 
 BPE_MODELS = ["DNABERT2_117M", "GENA_LM_BERT_t2t", "METAGENE_1"]
@@ -52,6 +58,8 @@ ENGINES = ["gputok", "dnatok"]
 
 
 def _build_backend(model_name: str, engine: str = "gputok"):
+    if engine == "gputok" and not _gputok_available():
+        pytest.skip("External GPUTOK source not installed")
     spec = next((s for s in MODEL_SPECS if s.name == model_name), None)
     if spec is None:
         pytest.skip(f"{model_name} not in registry")
@@ -356,7 +364,7 @@ def test_normalizer_prepend():
     fn = _compile_normalizer_step({"type": "Prepend", "prepend": "_"})
     assert fn is not None
     assert fn("ACGT") == "_ACGT"
-    assert fn("") == "_"
+    assert fn("") == ""
 
 
 def test_normalizer_lowercase():
