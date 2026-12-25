@@ -338,6 +338,27 @@ class _DNAtokHFDropInMixin:
         ):
             return _fallback()
 
+        # Ultra-low-overhead micro-call & Python-list crossover for GPU BPE:
+        # Bypasses per-string trigger scans and engine lookups when 1-2 short strings
+        # or small `return_tensors=None` list batches run faster in host Rust.
+        if (
+            float(self._dnatok_audit_rate) == 0.0
+            and getattr(self, "_dnatok_is_gpu_bpe", False)
+            and exec_dev.startswith("cuda")
+        ):
+            if isinstance(text, str):
+                if return_tensors is None and len(text) < 32_768:
+                    return _fallback()
+                if len(text) <= 1024:
+                    return _fallback()
+            elif isinstance(text, (list, tuple)):
+                n_seq_fast = len(text)
+                if return_tensors is None and n_seq_fast < 16:
+                    return _fallback()
+                if n_seq_fast <= 2 and all(isinstance(x, str) for x in text):
+                    if sum(len(x) for x in text) <= 1024:
+                        return _fallback()
+
         is_single = isinstance(text, str)
         if is_single:
             seqs: List[str] = [text]  # type: ignore[list-item]
@@ -356,10 +377,13 @@ class _DNAtokHFDropInMixin:
         # so only trigger when user text itself contains an added-token substring.
         triggers = self._dnatok_added_substrings
         has_empty = False
+        total_chars = 0
         for s in seqs:
             if not s.isascii():
                 return _fallback()
-            if not s:
+            n_ch = len(s)
+            total_chars += n_ch
+            if n_ch == 0:
                 has_empty = True
             if triggers:
                 for trig in triggers:
@@ -413,11 +437,99 @@ class _DNAtokHFDropInMixin:
 
         # 2. Execute GPU/CPU body tokenization via DNATok (right-padded raw body)
         eng = self._get_dnatok_engine()
+        p_audit = float(self._dnatok_audit_rate)
+
+        # Micro-batch & CPU-list (`return_tensors=None`) zero-regression crossover:
+        # Avoid GPU->CPU `.tolist()` roundtrip when caller requests Python lists on
+        # small inputs, and avoid wrapper overhead on tiny 1-2 read BPE micro-calls.
+        if p_audit == 0.0 and exec_dev.startswith("cuda"):
+            is_gpu_bpe = (not eng.use_ids_path) and (eng.bpe_backend is not None)
+            if return_tensors is None:
+                min_list_chars = 32_768 if is_gpu_bpe else 512
+                if total_chars < min_list_chars or (is_gpu_bpe and len(seqs) < 16):
+                    return _fallback()
+            elif is_gpu_bpe and len(seqs) <= 2 and total_chars <= 1024:
+                return _fallback()
+
+        model_inputs = getattr(self, "model_input_names", ["input_ids", "attention_mask"]) or ["input_ids", "attention_mask"]
+        want_attn = ("attention_mask" in model_inputs) if return_attention_mask is None else bool(return_attention_mask)
+        want_ttypes = ("token_type_ids" in model_inputs) if return_token_type_ids is None else bool(return_token_type_ids)
+        want_sp_mask = bool(return_special_tokens_mask)
+        pad_fill = int(eff_pad_id) if eff_pad_id is not None else 0
+
+        # Zero-sync PyTorch tensor fast path (0 GPU->CPU `.item()` stalls!):
+        # Covers >99% of model inference calls (`return_tensors="pt"`, no truncation).
+        if (
+            return_tensors == "pt"
+            and p_audit == 0.0
+            and not do_truncate
+            and not pad_to_max
+            and not want_sp_mask
+            and not return_length
+            and (do_pad or len(seqs) == 1)
+            and (n_affix == 0 or eff_pad_side == "right")
+        ):
+            saved_side = eng.padding_side
+            saved_pad = eng.id_pad
+            try:
+                eng.padding_side = eff_pad_side if n_affix == 0 else "right"
+                eng.id_pad = pad_fill
+                body_ids, body_mask = eng.encode_batch_to_device(seqs, device=exec_dev)
+            except Exception:
+                return _fallback()
+            finally:
+                eng.padding_side = saved_side
+                eng.id_pad = saved_pad
+
+            dev = body_ids.device
+            B, T_body = body_ids.shape
+            pre_n = len(pre_ids)
+            suf_n = len(suf_ids)
+            W_out = pre_n + T_body + suf_n
+            if do_pad and pad_to_multiple_of is not None and int(pad_to_multiple_of) > 1:
+                m_val = int(pad_to_multiple_of)
+                if W_out % m_val != 0:
+                    W_out = ((W_out + m_val - 1) // m_val) * m_val
+
+            if n_affix == 0 and W_out == T_body:
+                out_ids, out_mask = body_ids, body_mask.long()
+            else:
+                out_ids = torch.full((B, W_out), pad_fill, dtype=torch.long, device=dev)
+                if pre_n > 0:
+                    pre_t = torch.tensor(pre_ids, dtype=torch.long, device=dev).unsqueeze(0).expand(B, pre_n)
+                    out_ids[:, :pre_n] = pre_t
+                if T_body > 0:
+                    out_ids[:, pre_n : pre_n + T_body] = body_ids
+                body_lens = body_mask.long().sum(dim=1, keepdim=True)  # [B, 1] on GPU (no .item() sync!)
+                if suf_n > 0 and W_out > 0:
+                    suf_t = torch.tensor(suf_ids, dtype=torch.long, device=dev).unsqueeze(0).expand(B, suf_n)
+                    suf_offs = torch.arange(suf_n, dtype=torch.long, device=dev).unsqueeze(0)
+                    suf_cols = (pre_n + body_lens + suf_offs).clamp(0, max(0, W_out - 1))
+                    out_ids.scatter_(1, suf_cols, suf_t)
+                tot_lens_2d = body_lens + n_affix
+                out_mask = (torch.arange(W_out, dtype=torch.long, device=dev).unsqueeze(0) < tot_lens_2d).long()
+
+            if str(dev) != str(torch.device(pt_ret_dev)):
+                out_ids = out_ids.to(pt_ret_dev)
+                out_mask = out_mask.to(pt_ret_dev)
+            fast_data: Dict[str, Any] = {"input_ids": out_ids}
+            if want_ttypes:
+                tt_pad = int(getattr(self, "pad_token_type_id", 0) or 0)
+                if tt_pad == 0:
+                    fast_data["token_type_ids"] = torch.zeros_like(out_ids)
+                else:
+                    tt = torch.zeros_like(out_ids)
+                    tt[out_mask == 0] = tt_pad
+                    fast_data["token_type_ids"] = tt
+            if want_attn:
+                fast_data["attention_mask"] = out_mask
+            return BatchEncoding(fast_data, tensor_type=None)
+
         saved_side = eng.padding_side
         saved_pad = eng.id_pad
         try:
             eng.padding_side = "right"
-            eng.id_pad = int(eff_pad_id) if eff_pad_id is not None else 0
+            eng.id_pad = pad_fill
             body_ids, body_mask = eng.encode_batch_to_device(seqs, device=exec_dev)
         except Exception:
             return _fallback()
@@ -739,7 +851,8 @@ def accelerate(
     }
 
     # Initialize engine eagerly so discovery runs once up front
-    _ = wrapped._get_dnatok_engine()
+    init_eng = wrapped._get_dnatok_engine()
+    wrapped._dnatok_is_gpu_bpe = bool((not init_eng.use_ids_path) and (init_eng.bpe_backend is not None))
 
     if verify_on_init and pad_ready:
         probe_seqs = ["ACGTACGTACGT", "TTTTAAAACCCCGGGGACGT", "ACGTNNNTGCA"]

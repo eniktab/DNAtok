@@ -266,3 +266,44 @@ def test_cli_help_and_list_models(capsys):
     rows = json.loads(out)
     assert len(rows) == 19
 
+
+def test_finite_margin_counterexample_acgtagcat():
+    """Mechanically verify the 9-bp periodic cascade counterexample `ACGTAGCAT`
+    (Supplementary Methods Section 1.4): under the 7-rule 2-base merge table
+    (L_max=2, K=6, sigma=2), finite-margin CachedLMMBPE diverges on `ACGTAGCAT`
+    while `dnatok.accelerate()` (CUDA BPE / upstream fallback) remains 100% exact."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from transformers import PreTrainedTokenizerFast
+    from dnatok_lmm_bpe import CachedLMMBPE
+
+    vocab = {
+        "[UNK]": 0, "A": 1, "C": 2, "G": 3, "T": 4, "N": 5,
+        "AT": 6, "CA": 7, "GC": 8, "AG": 9, "TA": 10, "GT": 11, "AC": 12,
+    }
+    for i in range(13, 112):
+        vocab[f"[SP{i}]"] = i
+    merges = [("A", "T"), ("C", "A"), ("G", "C"), ("A", "G"), ("T", "A"), ("G", "T"), ("A", "C")]
+    tok_obj = Tokenizer(BPE(vocab=vocab, merges=merges, unk_token="[UNK]"))
+    hf = PreTrainedTokenizerFast(tokenizer_object=tok_obj, unk_token="[UNK]", pad_token="[SP13]")
+
+    s9 = "ACGTAGCAT"
+    ref_toks = [hf.convert_ids_to_tokens(i) for i in hf.encode(s9, add_special_tokens=False)]
+    assert ref_toks == ["AC", "G", "TA", "GC", "AT"]
+    w6_toks = [hf.convert_ids_to_tokens(i) for i in hf.encode(s9[:6], add_special_tokens=False)]
+    assert w6_toks == ["AC", "GT", "AG"]
+
+    lmm = CachedLMMBPE(hf)
+    assert (lmm.K, lmm.safety) == (6, 2)
+    lmm_toks = [hf.convert_ids_to_tokens(i) for i in lmm.encode_one(s9)]
+    assert lmm_toks == ["AC", "GT", "A", "GC", "AT"]
+    assert lmm_toks != ref_toks
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    accel = dnatok.accelerate(hf, device=dev)
+    long_cascade = s9 * 40
+    got = accel([long_cascade, "GTAGCAT" * 40], add_special_tokens=False, padding=True, return_tensors="pt")
+    ref = hf([long_cascade, "GTAGCAT" * 40], add_special_tokens=False, padding=True, return_tensors="pt")
+    assert torch.equal(got["input_ids"].cpu(), ref["input_ids"].cpu())
+
+

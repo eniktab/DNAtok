@@ -2550,15 +2550,38 @@ private:
     ensure_output_workspace(B, out_cols);
     const int out_stride = static_cast<int>(ws_out_tokens_.size(1));
 
-    // Tier A: Short-Read Warp-Cooperative Direct BPE (T_max <= 256, ANY vocab size!)
-    if (T_max <= 256 && enable_halo_multi_sm_) {
-      launch_warp_direct(d_bytes_ptr, d_offs_ptr, B, has_barriers,
-                         out_stride, d_max_len, zero_tail, stream);
-      return;
-    }
-
-    // Tier B: Unified Warp-Cooperative Halo-Chunk BPE across 48..160+ SMs (ANY vocab size!)
+    // Occupancy-aware multi-tier GPU BPE dispatch (when enable_halo_multi_sm_ == true):
+    //   1. Zero-halo 1-CTA-per-sequence shared-memory DLL (`launch_sram_tier`) whenever
+    //      `use_compact_` holds and either:
+    //        - `T_max <= 256` and `B < 8 * num_sms_` (gives 4-8 warps/seq, 1 item/thread),
+    //        - `T_max <= 1024` and `B <= 2` (single-CTA launch avoids 3-kernel stitch overhead), or
+    //        - `T_max <= 2048` and `B` already saturates the SMs (`B >= num_sms_` for H=32
+    //          [33% halo], or `B >= max(1, num_sms_/4)` for H=64 [100% halo]).
+    //   2. Short-read 1-warp-per-sequence (`launch_warp_direct`) for huge short-read batches
+    //      (`T_max <= 256` and `B >= 8 * num_sms_`, or wide vocabularies `V > 65,534`).
+    //   3. Multi-SM overlapping warp-halo windows (`run_warp_halo_multi_sm`) for small batches
+    //      at medium length (`B < min_sram_B`) and all long contigs (`T_max > 2048` up to 131+ kbp).
     if (enable_halo_multi_sm_) {
+      const int halo_w = (vocab_.max_operand_len <= 32) ? 32 : 64;
+      const int min_sram_B = (halo_w == 64) ? std::max(1, num_sms_ / 4) : std::max(1, num_sms_);
+      const bool prefer_zero_halo_sram =
+          use_compact_ && (
+              (T_max <= 256 && B < num_sms_ * 8) ||
+              (T_max <= 1024 && B <= 2) ||
+              (T_max <= 2048 && B >= min_sram_B)
+          );
+      if (prefer_zero_halo_sram) {
+        launch_sram_tier(d_bytes_ptr, d_offs_ptr, B, T_max, has_barriers,
+                         ws_out_tokens_.data_ptr<std::int32_t>(),
+                         ws_out_lengths_.data_ptr<std::int32_t>(),
+                         out_stride, d_max_len, zero_tail, stream);
+        return;
+      }
+      if (T_max <= 256) {
+        launch_warp_direct(d_bytes_ptr, d_offs_ptr, B, has_barriers,
+                           out_stride, d_max_len, zero_tail, stream);
+        return;
+      }
       run_warp_halo_multi_sm(slot, d_bytes_ptr, d_offs_ptr, B, T_max,
                              has_barriers, out_stride, d_gap_cnt, d_max_len,
                              zero_tail, stream);

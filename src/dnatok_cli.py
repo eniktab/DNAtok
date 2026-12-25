@@ -39,7 +39,7 @@ MODEL_REGISTRY = {
     ),
     "GROVER (86M)": (
         "PoetschLab/GROVER", "CUDA_BPE", "GB10",
-        "Frequency-balanced human DNA BPE (609 vocab, 604 merges)",
+        "Frequency-balanced human DNA BPE (610 vocab, 604 merges)",
     ),
     "GENA-LM-T2T (111M)": (
         "AIRI-Institute/gena-lm-bert-base-t2t", "CUDA_BPE", "GB10/H200/A100",

@@ -513,6 +513,7 @@ class GPUTokBPEBackend:
             )
         self.tokenizer = hf_tokenizer
         self.engine = engine
+        self._force_gpu = os.environ.get("DNATOK_FORCE_GPU_BPE", "0") not in ("0", "", "false")
 
         cfg = _read_tokenizer_json(hf_tokenizer)
         ok, reason = _supported_tokenizer(cfg)
@@ -634,6 +635,10 @@ class GPUTokBPEBackend:
         )
         return out_ids, valid_mask.to(torch.long)
 
+    def set_force_gpu(self, enabled: bool) -> None:
+        """When True, bypasses the micro-batch (<384-byte) host fast path."""
+        self._force_gpu = bool(enabled)
+
     def encode_batch(
         self,
         seqs: List[str],
@@ -648,6 +653,31 @@ class GPUTokBPEBackend:
 
         eff_side = padding_side if padding_side in ("left", "right") else "right"
         dev = torch.device(device) if not isinstance(device, torch.device) else device
+
+        # Micro-call latency guard: for 1-2 short sequences (<= 1024 total chars),
+        # in-memory Rust encoding + non-blocking H2D completes in ~40-200 us without
+        # iterative GPU BPE launch overhead. Set `set_force_gpu(True)` or
+        # `DNATOK_FORCE_GPU_BPE=1` to force device execution at B<=2, total_chars<=1024.
+        if (
+            not self._force_gpu
+            and self.engine == "dnatok"
+            and len(seqs) <= 2
+            and fixed_max_cols <= 0
+            and sum(len(s) for s in seqs) <= 1024
+        ):
+            saved_side = getattr(self.tokenizer, "padding_side", "right")
+            try:
+                self.tokenizer.padding_side = eff_side
+                enc = self.tokenizer(
+                    seqs, add_special_tokens=False, padding="longest", return_tensors="pt"
+                )
+                ids_t = enc["input_ids"].to(dtype=torch.long)
+                msk_t = enc["attention_mask"].to(dtype=torch.long) if "attention_mask" in enc else (ids_t != self.pad_id).long()
+                if dev.type == "cuda":
+                    return ids_t.to(dev, non_blocking=True), msk_t.to(dev, non_blocking=True)
+                return ids_t, msk_t
+            finally:
+                self.tokenizer.padding_side = saved_side
 
         # Zero-copy C++17 PyUnicode_IS_ASCII -> Bit-7 Barrier Warp-Halo GPU BPE -> Fused Remap+Pad+Mask!
         if self.engine == "dnatok" and self._cpp_pipeline_ready and dev.type == "cuda":

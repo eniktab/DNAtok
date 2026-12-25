@@ -1133,7 +1133,7 @@ class DNATok:
         self.kmer_lut_flat = np.asarray(kmer_flat, dtype=np.int64)
         if invalid_count > 0:
             multi_count = int((kmer_lengths > 0).sum())
-            self.log.warning(
+            self.log.debug(
                 f"K-mer LUT incomplete: {invalid_count}/{len(kmer_lut)} k-mers are not single tokens (e.g. containing 'N'). "
                 f"{multi_count} entries have multi-token expansions; exact fallback will use these when needed. "
                 "Set DNATOK_ALLOW_INCOMPLETE_KMER_LUT=1 to map missing k-mers to a fallback ID (approx)."
@@ -1672,7 +1672,7 @@ class DNATok:
                 return
             ids_list, success = expanded
             if not success.all():
-                self.log.warning(
+                self.log.debug(
                     "K-mer LUT expansion incomplete during sanity check; disabling multi-token expansions."
                 )
                 self.kmer_lut_offsets = None
@@ -1685,7 +1685,7 @@ class DNATok:
             ids_exp = self._pad_id_list(ids_list, dtype=torch.long)
             ids_tok = self._tokenize_batch_cpu(seqs, dtype=torch.long, pin=False)
             if ids_exp.shape != ids_tok.shape or not torch.equal(ids_exp, ids_tok):
-                self.log.warning(
+                self.log.debug(
                     "K-mer LUT expansion mismatch vs tokenizer; disabling multi-token expansions."
                 )
                 self.kmer_lut_offsets = None
@@ -4818,7 +4818,7 @@ class DNATok:
                         ev.record(tok_stream)
                         while not stop_ev.is_set():
                             try:
-                                q.put((True, (ids_d, mask_d, ev)), timeout=0.05)
+                                q.put((True, (ids_d, mask_d, ev)), timeout=0.25)
                                 break
                             except queue.Full:
                                 continue
