@@ -235,6 +235,18 @@ __device__ __forceinline__ int lookup_substr_id(
   }
 }
 
+// 3-bit associative wavefront monoid (f<<2)|(v<<1)|x (Co-Scientist Section 1.3):
+//   x (bit 0): XOR parity since segment reset (1 = even 0-based offset 0, 2, 4, ...)
+//   v (bit 1): start_ok flag propagated from run start i_0 (1 iff rk[i_0] < r_{pv[i_0]})
+//   f (bit 2): segment-reset flag (1 iff a reset occurred)
+// Dead slots emit identity 0u (f=0, v=0, x=0).
+struct WavefrontMonoidOp {
+  __device__ __forceinline__ std::uint32_t operator()(
+      std::uint32_t a, std::uint32_t b) const {
+    return (b & 4u) ? b : ((a & 6u) | ((a ^ b) & 1u));
+  }
+};
+
 struct SegParityOp {
   __device__ __forceinline__ std::uint32_t operator()(
       std::uint32_t a, std::uint32_t b) const {
@@ -273,33 +285,81 @@ __device__ __forceinline__ int block_min_reduce(int local_min, int* sh_warp_min)
   return sh_warp_min[0];
 }
 
-// Bank-conflict-free padded index for 32-lane x 8-IPT warp SRAM (stride 9, gcd(9,32)=1)
+__device__ __forceinline__ void block_min2_reduce(
+    int local_min, int local_hdyn, int* sh_warp_buf, int& out_min, int& out_hdyn) {
+  const int tid  = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid  = tid >> 5;
+
+  int v0 = local_min;
+  int v1 = local_hdyn;
+  #pragma unroll
+  for (int d = 16; d >= 1; d >>= 1) {
+    v0 = min(v0, __shfl_xor_sync(0xFFFFFFFFu, v0, d));
+    v1 = min(v1, __shfl_xor_sync(0xFFFFFFFFu, v1, d));
+  }
+  if (lane == 0) {
+    sh_warp_buf[wid]     = v0;
+    sh_warp_buf[wid + 8] = v1;
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    int w0 = (lane < (DNATOK_BLOCK_SIZE >> 5)) ? sh_warp_buf[lane]     : 0x7FFFFFFF;
+    int w1 = (lane < (DNATOK_BLOCK_SIZE >> 5)) ? sh_warp_buf[lane + 8] : 0x7FFFFFFF;
+    #pragma unroll
+    for (int d = 4; d >= 1; d >>= 1) {
+      w0 = min(w0, __shfl_xor_sync(0xFFFFFFFFu, w0, d));
+      w1 = min(w1, __shfl_xor_sync(0xFFFFFFFFu, w1, d));
+    }
+    if (lane == 0) {
+      sh_warp_buf[0] = w0;
+      sh_warp_buf[8] = w1;
+    }
+  }
+  __syncthreads();
+  out_min  = sh_warp_buf[0];
+  out_hdyn = sh_warp_buf[8];
+}
+
+// Bank-conflict-free padded index for 32-lane x IPT warp SRAM (stride IPT+1, odd -> gcd(IPT+1,32)=1)
+template <int IPT_SHIFT = 3>
 __device__ __forceinline__ int warp_pad_idx(int logical_i) {
-  return logical_i + (logical_i >> 3);
+  return logical_i + (logical_i >> IPT_SHIFT);
 }
 
 // ---------------------------------------------------------------------------
-// Unified Warp-Cooperative Short-Read & Halo-Chunk BPE Kernel (1 Warp = 32 Threads)
-// Supports BOTH Compact (V <= 65,535, 8-byte hash) AND Wide (V > 65,535, 16-byte hash)!
+// Unified Multi-Width Warp-Wavefront BPE Kernel (1 Warp = 32 Threads, IPT in {8, 16, 32})
+// Combines:
+//   - Active-Window Dynamic Causal Horizon (H_dyn = min_{active p} min_use[nt[p]])
+//   - O(1) 3-Ballot (x, v, f) Unified Strict-Local-Min + Homopolymer + Barrier Rule
+//   - 16x16 Shared-Memory Wave-0 Dimer Seed LUT (0 L2 hash probes on Wave 0!)
+//   - Zero-Spill Bit-Packed uint32_t Register Masks (0 local arrays even at IPT=32 / L=1,024!)
 // ---------------------------------------------------------------------------
 
-template <typename TokT, typename RankT, bool COMPACT, bool IS_HALO>
-struct WarpBpeSmem {
-  TokT          tk[288];
-  RankT         rk[288];
-  TokT          nt[288];
-  std::uint16_t eb[288];
-  std::int16_t  nx[288];
-  std::int16_t  pv[288];
-  std::uint8_t  br[288];
-  std::uint8_t  fired[288];
+template <bool IS_HALO, int PAD_W>
+struct WarpEbStorage {};
+
+template <int PAD_W>
+struct WarpEbStorage<true, PAD_W> {
+  std::uint16_t eb[PAD_W];
+};
+
+template <typename TokT, typename RankT, bool COMPACT, bool IS_HALO, int PAD_W = 288>
+struct WarpBpeSmem : WarpEbStorage<IS_HALO, PAD_W> {
+  TokT          tk[PAD_W];
+  RankT         rk[PAD_W];
+  TokT          nt[PAD_W];
+  std::int16_t  nx[PAD_W];
+  std::int16_t  pv[PAD_W];
+  std::uint8_t  flg[PAD_W];  // bit 0: fired, bit 1: right-hand barrier (br)
   int           head;
   int           tail;
   int           left_open;
   int           right_open;
 };
 
-template <typename TokT, typename RankT, bool COMPACT, bool IS_HALO>
+template <typename TokT, typename RankT, bool COMPACT, bool IS_HALO, int IPT = 8, int IPT_SHIFT = 3>
 __global__ void bpe_warp_unified_kernel(
     const std::uint64_t* __restrict__ d_compact_table,
     const MergeSlot128* __restrict__  d_wide_table,
@@ -310,6 +370,9 @@ __global__ void bpe_warp_unified_kernel(
     const std::uint64_t* __restrict__ d_rule_ab_wide,
     const RankT* __restrict__         d_min_right_rule,
     const RankT* __restrict__         d_min_left_rule,
+    const RankT* __restrict__         d_min_use_tok,
+    const std::uint8_t* __restrict__  d_seed_code,
+    const std::uint64_t* __restrict__ d_seed_lut64,
     const SubstrSlot* __restrict__    d_str_table,
     std::uint32_t                     str_shift,
     std::uint32_t                     str_mask,
@@ -333,14 +396,24 @@ __global__ void bpe_warp_unified_kernel(
     std::int32_t                      out_stride,
     std::int32_t* __restrict__        d_batch_max_len,
     bool                              zero_tail) {
-  constexpr int IPT = 8;
+  static_assert(IPT <= 32 && (1 << IPT_SHIFT) == IPT, "IPT must be <= 32 power of 2");
+  constexpr int MAX_W = 32 * IPT;
+  constexpr int PAD_W = 32 * (IPT + 1);
   constexpr RankT NO_MRG = COMPACT ? static_cast<RankT>(NO_MERGE16)
                                    : static_cast<RankT>(NO_MERGE32);
   constexpr int NO_MRG_INT = COMPACT ? static_cast<int>(NO_MERGE16)
                                      : static_cast<int>(NO_MERGE32);
 
+  __shared__ std::uint8_t  sh_seed_code[256];
+  __shared__ std::uint64_t sh_seed_lut[256];
+  for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+    sh_seed_code[idx] = d_seed_code[idx];
+    sh_seed_lut[idx]  = d_seed_lut64[idx];
+  }
+  __syncthreads();
+
   extern __shared__ std::uint8_t raw_smem[];
-  using SmemT = WarpBpeSmem<TokT, RankT, COMPACT, IS_HALO>;
+  using SmemT = WarpBpeSmem<TokT, RankT, COMPACT, IS_HALO, PAD_W>;
   SmemT* warp_smem_all = reinterpret_cast<SmemT*>(raw_smem);
 
   const int lane     = threadIdx.x & 31;
@@ -371,7 +444,7 @@ __global__ void bpe_warp_unified_kernel(
   }
 
   const int n = Rm - Lm;
-  if (n <= 0 || n > 256) {
+  if (n <= 0 || n > MAX_W) {
     if constexpr (IS_HALO) {
       if (lane == 0) d_chunk_counts[unit_id] = 0;
     } else {
@@ -389,28 +462,26 @@ __global__ void bpe_warp_unified_kernel(
   }
 
   const std::uint8_t* seq_bytes = d_bytes + seq_start;
-  const int base_idx = lane << 3;
-  std::uint8_t alive_mask = 0u;
+  const int base_idx = lane << IPT_SHIFT;
+  std::uint32_t alive_mask = 0u;
 
-  #pragma unroll
   for (int j = 0; j < IPT; ++j) {
     const int i  = base_idx + j;
-    const int si = warp_pad_idx(i);
-    ws.fired[si] = 0u;
+    const int si = warp_pad_idx<IPT_SHIFT>(i);
     if (i < n) {
       const std::uint8_t raw = seq_bytes[Lm + i];
       const std::uint8_t ch  = has_barriers ? (raw & 0x7Fu) : raw;
       const std::uint8_t brv = has_barriers ? ((raw >> 7) & 1u) : 0u;
-      ws.tk[si] = d_byte_to_id[ch];
-      ws.eb[si] = static_cast<std::uint16_t>(i + 1);
-      ws.nx[si] = (i < n - 1) ? static_cast<std::int16_t>(i + 1) : NIL16;
-      ws.pv[si] = (i > 0)     ? static_cast<std::int16_t>(i - 1) : NIL16;
-      ws.br[si] = brv;
-      alive_mask |= static_cast<std::uint8_t>(1u << j);
+      ws.tk[si]  = d_byte_to_id[ch];
+      if constexpr (IS_HALO) ws.eb[si] = static_cast<std::uint16_t>(i + 1);
+      ws.nx[si]  = (i < n - 1) ? static_cast<std::int16_t>(i + 1) : NIL16;
+      ws.pv[si]  = (i > 0)     ? static_cast<std::int16_t>(i - 1) : NIL16;
+      ws.flg[si] = static_cast<std::uint8_t>(brv << 1);
+      alive_mask |= (1u << j);
     } else {
-      ws.nx[si] = DEAD16;
-      ws.rk[si] = NO_MRG;
-      ws.br[si] = 0u;
+      ws.nx[si]  = DEAD16;
+      ws.rk[si]  = NO_MRG;
+      ws.flg[si] = 0u;
     }
   }
   if (lane == 0) {
@@ -445,17 +516,33 @@ __global__ void bpe_warp_unified_kernel(
     }
   };
 
-  #pragma unroll
+  // Wave-0 Dimer Initialization via 16x16 __shared__ Seed LUT (0 L2 hash probes on DNA dimers!)
   for (int j = 0; j < IPT; ++j) {
     const int i = base_idx + j;
     if (i < n) {
-      const int si = warp_pad_idx(i);
-      if (i < n - 1 && ws.br[si] == 0u) {
-        RankT rk_v;
-        TokT  nt_v;
-        do_lookup(ws.tk[si], ws.tk[warp_pad_idx(i + 1)], rk_v, nt_v);
-        ws.rk[si] = rk_v;
-        ws.nt[si] = nt_v;
+      const int si = warp_pad_idx<IPT_SHIFT>(i);
+      if (i < n - 1 && ((ws.flg[si] & 2u) == 0u)) {
+        const std::uint8_t ch0 = has_barriers ? (seq_bytes[Lm + i] & 0x7Fu)     : seq_bytes[Lm + i];
+        const std::uint8_t ch1 = has_barriers ? (seq_bytes[Lm + i + 1] & 0x7Fu) : seq_bytes[Lm + i + 1];
+        const std::uint8_t c0  = sh_seed_code[ch0];
+        const std::uint8_t c1  = sh_seed_code[ch1];
+        if (c0 < 15u && c1 < 15u) {
+          const std::uint64_t sv  = sh_seed_lut[(static_cast<int>(c0) << 4) | static_cast<int>(c1)];
+          const std::uint32_t srk = static_cast<std::uint32_t>(sv >> 32);
+          if (srk == NO_MERGE32) {
+            ws.rk[si] = NO_MRG;
+            ws.nt[si] = static_cast<TokT>(0);
+          } else {
+            ws.rk[si] = static_cast<RankT>(srk);
+            ws.nt[si] = static_cast<TokT>(static_cast<std::int32_t>(sv & 0xFFFFFFFFu));
+          }
+        } else {
+          RankT rk_v;
+          TokT  nt_v;
+          do_lookup(ws.tk[si], ws.tk[warp_pad_idx<IPT_SHIFT>(i + 1)], rk_v, nt_v);
+          ws.rk[si] = rk_v;
+          ws.nt[si] = nt_v;
+        }
       } else {
         ws.rk[si] = NO_MRG;
         ws.nt[si] = static_cast<TokT>(0);
@@ -465,34 +552,40 @@ __global__ void bpe_warp_unified_kernel(
   __syncwarp(0xFFFFFFFFu);
 
   while (ws.head >= 0) {
-    // 1. Register-masked min-rank scan across live slots (0 bank conflicts!)
-    int my_min = NO_MRG_INT;
+    // 1. Joint register-masked (r_min, H_dyn) reduction across live slots
+    int my_min  = NO_MRG_INT;
+    int my_hdyn = NO_MRG_INT;
     std::uint32_t m_iter = alive_mask;
     while (m_iter != 0u) {
       const int j  = __ffs(m_iter) - 1;
       m_iter &= (m_iter - 1u);
-      const int si = warp_pad_idx(base_idx + j);
+      const int si = warp_pad_idx<IPT_SHIFT>(base_idx + j);
       if (ws.nx[si] != DEAD16) {
         const int rv = static_cast<int>(ws.rk[si]);
-        if (rv < my_min) my_min = rv;
+        if (rv < NO_MRG_INT) {
+          if (rv < my_min) my_min = rv;
+          const int mu = static_cast<int>(__ldg(&d_min_use_tok[ws.nt[si]]));
+          if (mu < my_hdyn) my_hdyn = mu;
+        }
       } else {
-        alive_mask &= static_cast<std::uint8_t>(~(1u << j));
+        alive_mask &= ~(1u << j);
       }
     }
 
     int best_int = my_min;
-    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 16));
-    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 8));
-    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 4));
-    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 2));
-    best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, 1));
+    int hdyn_int = my_hdyn;
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+      best_int = min(best_int, __shfl_xor_sync(0xFFFFFFFFu, best_int, d));
+      hdyn_int = min(hdyn_int, __shfl_xor_sync(0xFFFFFFFFu, hdyn_int, d));
+    }
 
-    int rL = NO_MRG_INT;
-    int rR = NO_MRG_INT;
-    int Reff = best_int;
+    int H_cand = (best_int < NO_MRG_INT)
+                     ? ((hdyn_int <= best_int) ? (best_int + 1) : hdyn_int)
+                     : NO_MRG_INT;
+    int H_lim = H_cand;
 
     if constexpr (IS_HALO) {
-      // Split warp: lanes 0..15 probe left boundary, lanes 16..31 probe right boundary!
       int local_p = NO_MRG_INT;
       const int sub_lane = lane & 15;
       if (lane < 16) {
@@ -501,8 +594,8 @@ __global__ void bpe_warp_unified_kernel(
           const int tL = Lm + h_idx;
           const bool bar_l = has_barriers && tL > 0 && ((seq_bytes[tL - 1] & 0x80u) != 0u);
           if (!bar_l && tL > 0) {
-            const TokT h_tok = ws.tk[warp_pad_idx(h_idx)];
-            if (static_cast<int>(__ldg(&d_min_right_rule[h_tok])) <= best_int) {
+            const TokT h_tok = ws.tk[warp_pad_idx<IPT_SHIFT>(h_idx)];
+            if (static_cast<int>(__ldg(&d_min_right_rule[h_tok])) < H_cand) {
               const int max_l = min(tL, max_tok_len);
               for (int l = sub_lane + 1; l <= max_l; l += 16) {
                 const int uid = lookup_substr_id(
@@ -521,13 +614,13 @@ __global__ void bpe_warp_unified_kernel(
       } else {
         const int t_idx = ws.tail;
         if (ws.right_open && t_idx >= 0) {
-          const int t_si = warp_pad_idx(t_idx);
+          const int t_si = warp_pad_idx<IPT_SHIFT>(t_idx);
           const int tR = Lm + static_cast<int>(ws.eb[t_si]);
-          const bool bar_r = (ws.br[t_si] != 0u) ||
+          const bool bar_r = ((ws.flg[t_si] & 2u) != 0u) ||
                              (has_barriers && tR > 0 && ((seq_bytes[tR - 1] & 0x80u) != 0u));
           if (!bar_r && tR < L) {
             const TokT t_tok = ws.tk[t_si];
-            if (static_cast<int>(__ldg(&d_min_left_rule[t_tok])) <= best_int) {
+            if (static_cast<int>(__ldg(&d_min_left_rule[t_tok])) < H_cand) {
               const int max_l = min(L - tR, max_tok_len);
               for (int l = sub_lane + 1; l <= max_l; l += 16) {
                 const int vid = lookup_substr_id(
@@ -544,59 +637,58 @@ __global__ void bpe_warp_unified_kernel(
           }
         }
       }
-      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 8));
-      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 4));
-      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 2));
-      local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, 1));
-      rL = __shfl_sync(0xFFFFFFFFu, local_p, 0);
-      rR = __shfl_sync(0xFFFFFFFFu, local_p, 16);
-      Reff = min(best_int, min(rL, rR));
-    }
+      #pragma unroll
+      for (int d = 8; d >= 1; d >>= 1) {
+        local_p = min(local_p, __shfl_xor_sync(0xFFFFFFFFu, local_p, d));
+      }
+      const int rL   = __shfl_sync(0xFFFFFFFFu, local_p, 0);
+      const int rR   = __shfl_sync(0xFFFFFFFFu, local_p, 16);
+      const int Reff = min(best_int, min(rL, rR));
+      if (Reff >= NO_MRG_INT) break;
 
-    if (Reff >= NO_MRG_INT) break;
-
-    TokT ia, ib;
-    bool is_sym = false;
-    if constexpr (COMPACT) {
-      const std::uint32_t ab = __ldg(&d_rule_ab_compact[Reff]);
-      ia = static_cast<TokT>(ab >> 16);
-      ib = static_cast<TokT>(ab & 0xFFFFu);
-      is_sym = (ia == ib);
-    } else {
-      const std::uint64_t ab = __ldg(&d_rule_ab_wide[Reff]);
-      ia = static_cast<TokT>(ab >> 32);
-      ib = static_cast<TokT>(ab & 0xFFFFFFFFULL);
-      is_sym = (ia == ib);
-    }
-
-    if constexpr (IS_HALO) {
       if (rL == Reff || rR == Reff) {
+        TokT ia;
+        bool is_sym = false;
+        if constexpr (COMPACT) {
+          const std::uint32_t ab = __ldg(&d_rule_ab_compact[Reff]);
+          ia = static_cast<TokT>(ab >> 16);
+          const TokT ib = static_cast<TokT>(ab & 0xFFFFu);
+          is_sym = (ia == ib);
+        } else {
+          const std::uint64_t ab = __ldg(&d_rule_ab_wide[Reff]);
+          ia = static_cast<TokT>(ab >> 32);
+          const TokT ib = static_cast<TokT>(ab & 0xFFFFFFFFULL);
+          is_sym = (ia == ib);
+        }
+
+        int did_pop_l0 = 0;
         if (lane == 0) {
           if (rL == Reff && ws.head >= 0) {
             ws.left_open = 1;
+            did_pop_l0   = 1;
             if (!is_sym) {
               const int h   = ws.head;
-              const int hsi = warp_pad_idx(h);
+              const int hsi = warp_pad_idx<IPT_SHIFT>(h);
               const int nh  = static_cast<int>(ws.nx[hsi]);
               ws.nx[hsi] = DEAD16;
               ws.rk[hsi] = NO_MRG;
               ws.head    = nh;
-              if (nh >= 0) ws.pv[warp_pad_idx(nh)] = NIL16;
+              if (nh >= 0) ws.pv[warp_pad_idx<IPT_SHIFT>(nh)] = NIL16;
               else ws.tail = -1;
             } else {
               int h = ws.head;
               while (h >= 0) {
-                const int hsi = warp_pad_idx(h);
+                const int hsi = warp_pad_idx<IPT_SHIFT>(h);
                 if (ws.tk[hsi] != ia) break;
-                const bool had_bar = (ws.br[hsi] != 0u);
+                const bool had_bar = ((ws.flg[hsi] & 2u) != 0u);
                 const int nh = static_cast<int>(ws.nx[hsi]);
                 ws.nx[hsi] = DEAD16;
                 ws.rk[hsi] = NO_MRG;
                 h = nh;
-                if (had_bar) break;  // barrier stops homopolymer boundary cascade!
+                if (had_bar) break;
               }
               ws.head = h;
-              if (h >= 0) ws.pv[warp_pad_idx(h)] = NIL16;
+              if (h >= 0) ws.pv[warp_pad_idx<IPT_SHIFT>(h)] = NIL16;
               else ws.tail = -1;
             }
           }
@@ -609,8 +701,8 @@ __global__ void bpe_warp_unified_kernel(
               int k_run = 0;
               int cur   = ws.tail;
               while (cur >= 0) {
-                const int csi = warp_pad_idx(cur);
-                if (cur != ws.tail && ws.br[csi] != 0u) break;
+                const int csi = warp_pad_idx<IPT_SHIFT>(cur);
+                if (cur != ws.tail && ((ws.flg[csi] & 2u) != 0u)) break;
                 if (ws.tk[csi] != ia) break;
                 ++k_run;
                 cur = static_cast<int>(ws.pv[csi]);
@@ -619,14 +711,15 @@ __global__ void bpe_warp_unified_kernel(
             }
             if (pop_right) {
               ws.right_open = 1;
+              did_pop_l0    = 1;
               const int t   = ws.tail;
-              const int tsi = warp_pad_idx(t);
+              const int tsi = warp_pad_idx<IPT_SHIFT>(t);
               const int pt  = static_cast<int>(ws.pv[tsi]);
               ws.nx[tsi] = DEAD16;
               ws.rk[tsi] = NO_MRG;
               ws.tail    = pt;
               if (pt >= 0) {
-                const int ptsi = warp_pad_idx(pt);
+                const int ptsi = warp_pad_idx<IPT_SHIFT>(pt);
                 ws.nx[ptsi] = NIL16;
                 ws.rk[ptsi] = NO_MRG;
               } else {
@@ -637,157 +730,169 @@ __global__ void bpe_warp_unified_kernel(
         }
         __syncwarp(0xFFFFFFFFu);
         if (ws.head < 0) break;
-      }
-    }
-
-    // 2. Mark firing non-overlapping pairs at Reff
-    const RankT R_val = static_cast<RankT>(Reff);
-    if (!is_sym) {
-      #pragma unroll
-      for (int j = 0; j < IPT; ++j) {
-        const int p  = base_idx + j;
-        if (p < n) {
-          const int si = warp_pad_idx(p);
-          if (ws.nx[si] >= 0 && ws.rk[si] == R_val) {
-            ws.fired[si] = 1u;
-          }
-        }
-      }
-    } else {
-      // Exact O(1) 2-ballot segmented-XOR scan with inclusive r_lane mask (Co-Scientist Area 2.1)
-      std::uint8_t is_one_mask = 0u;
-      std::uint8_t loc_x[IPT];
-      std::uint8_t loc_f[IPT];
-      std::uint8_t cur_x = 0u;
-      std::uint8_t cur_f = 0u;
-      #pragma unroll
-      for (int j = 0; j < IPT; ++j) {
-        const int p  = base_idx + j;
-        const int si = warp_pad_idx(p);
-        std::uint8_t ex = 0u, ef = 0u;
-        if (p < n && ws.nx[si] != DEAD16) {
-          if (ws.nx[si] >= 0 && ws.rk[si] == R_val) {
-            ex = 1u;
-            ef = 0u;
-            is_one_mask |= static_cast<std::uint8_t>(1u << j);
-          } else {
-            ex = 0u;
-            ef = 1u;  // resets parity carry (includes barrier_r == 1 since rk == NO_MRG!)
-          }
-        }
-        // Exclusive local state BEFORE slot j
-        loc_x[j] = cur_x;
-        loc_f[j] = cur_f;
-        // Advance inclusive monoid: (cur_x, cur_f) (+) (ex, ef)
-        cur_x = ef ? ex : (cur_x ^ ex);
-        cur_f = cur_f | ef;
-      }
-
-      const std::uint32_t mask_x = __ballot_sync(0xFFFFFFFFu, cur_x != 0u);
-      const std::uint32_t mask_f = __ballot_sync(0xFFFFFFFFu, cur_f != 0u);
-      const std::uint32_t lower  = (1u << lane) - 1u;
-      const std::uint32_t prev_f = mask_f & lower;
-      const std::uint32_t r_lane = prev_f ? (31u - __clz(prev_f)) : 0u;
-      const std::uint32_t active = lower & ~((1u << r_lane) - 1u);  // r_lane INCLUSIVE!
-      const std::uint8_t  carry  = static_cast<std::uint8_t>(__popc(mask_x & active) & 1);
-
-      #pragma unroll
-      for (int j = 0; j < IPT; ++j) {
-        if ((is_one_mask >> j) & 1u) {
-          const std::uint8_t excl_par = loc_f[j] ? loc_x[j] : (loc_x[j] ^ carry);
-          if (excl_par == 0u) {
-            ws.fired[warp_pad_idx(base_idx + j)] = 1u;
-          }
-        }
-      }
-    }
-    __syncwarp(0xFFFFFFFFu);
-
-    // 3. Commit DLL splice & propagate barrier_r[p] = barrier_r[q] (CE 1B!)
-    int q_saved[IPT];
-    #pragma unroll
-    for (int j = 0; j < IPT; ++j) {
-      const int p  = base_idx + j;
-      const int si = warp_pad_idx(p);
-      if (p < n && ws.fired[si]) {
-        const int q   = static_cast<int>(ws.nx[si]);
-        const int qsi = warp_pad_idx(q);
-        q_saved[j] = q;
-        const std::int16_t ool = ws.nx[qsi];
-        ws.tk[si]  = ws.nt[si];
-        ws.eb[si]  = ws.eb[qsi];
-        ws.br[si]  = ws.br[qsi];
-        ws.nx[si]  = ool;
-        ws.nx[qsi] = DEAD16;
-        ws.rk[qsi] = NO_MRG;
-        if (ool != NIL16) {
-          ws.pv[warp_pad_idx(ool)] = static_cast<std::int16_t>(p);
-        } else {
-          ws.tail = p;
-        }
+        const int did_pop = __shfl_sync(0xFFFFFFFFu, did_pop_l0, 0);
+        if (did_pop) continue;  // Drain exposed boundary pops before multi-rank wavefront (Co-Scientist 1.4)
+        H_lim = best_int + 1;   // Even-length right-tail homopolymer merges cleanly at single rank best_int
       } else {
-        q_saved[j] = -1;
+        H_lim = min(H_cand, min(rL, rR));
+        if (H_lim <= best_int) H_lim = best_int + 1;
+      }
+    } else {
+      if (best_int >= NO_MRG_INT) break;
+    }
+
+    // 2. O(1) 3-Ballot (x, v, f) Unified Multi-Rank Wavefront Firing (0 arrays, 0 register spills!)
+    const RankT H_val = static_cast<RankT>(min(H_lim, NO_MRG_INT));
+    std::uint32_t loc_x_bits = 0u;
+    std::uint32_t loc_v_bits = 0u;
+    std::uint32_t loc_f_bits = 0u;
+    std::uint32_t cand_mask  = 0u;
+    std::uint8_t  cur_x = 0u;
+    std::uint8_t  cur_v = 0u;
+    std::uint8_t  cur_f = 0u;
+
+    m_iter = alive_mask;
+    while (m_iter != 0u) {
+      const int j  = __ffs(m_iter) - 1;
+      m_iter &= (m_iter - 1u);
+      const int si = warp_pad_idx<IPT_SHIFT>(base_idx + j);
+      const RankT rk_k = ws.rk[si];
+      if (rk_k >= H_val) {
+        cur_x = 0u;
+        cur_v = 0u;
+        cur_f = 1u;
+      } else {
+        const int p_prev = static_cast<int>(ws.pv[si]);
+        const RankT r_prev = (p_prev >= 0) ? ws.rk[warp_pad_idx<IPT_SHIFT>(p_prev)] : NO_MRG;
+        if (rk_k != r_prev) {
+          cur_x = 1u;
+          cur_v = (rk_k < r_prev) ? 1u : 0u;
+          cur_f = 1u;
+        } else {
+          cur_x ^= 1u;
+        }
+        const std::uint32_t bit = (1u << j);
+        if (cur_x) loc_x_bits |= bit;
+        if (cur_v) loc_v_bits |= bit;
+        if (cur_f) loc_f_bits |= bit;
+        cand_mask |= bit;
+      }
+    }
+
+    const std::uint32_t mask_x  = __ballot_sync(0xFFFFFFFFu, cur_x != 0u);
+    const std::uint32_t mask_v  = __ballot_sync(0xFFFFFFFFu, cur_v != 0u);
+    const std::uint32_t mask_f  = __ballot_sync(0xFFFFFFFFu, cur_f != 0u);
+    const std::uint32_t lower   = (1u << lane) - 1u;
+    const std::uint32_t prev_f  = mask_f & lower;
+    const std::uint32_t r_lane  = prev_f ? (31u - __clz(prev_f)) : 0u;
+    const std::uint32_t active  = lower & ~((1u << r_lane) - 1u);
+    const std::uint32_t carry_x = static_cast<std::uint32_t>(__popc(mask_x & active) & 1);
+    const std::uint32_t carry_v = prev_f ? ((mask_v >> r_lane) & 1u) : 0u;
+
+    std::uint32_t fired_local_mask = 0u;
+    std::uint32_t c_iter = cand_mask;
+    while (c_iter != 0u) {
+      const int j = __ffs(c_iter) - 1;
+      c_iter &= (c_iter - 1u);
+      const std::uint32_t lf    = (loc_f_bits >> j) & 1u;
+      const std::uint32_t lx    = (loc_x_bits >> j) & 1u;
+      const std::uint32_t lv    = (loc_v_bits >> j) & 1u;
+      const std::uint32_t par_k = lf ? lx : (lx ^ carry_x);
+      const std::uint32_t ok_k  = lf ? lv : carry_v;
+      if (par_k & ok_k) {
+        const int si = warp_pad_idx<IPT_SHIFT>(base_idx + j);
+        const int q  = static_cast<int>(ws.nx[si]);
+        const RankT r_next = (q >= 0) ? ws.rk[warp_pad_idx<IPT_SHIFT>(q)] : NO_MRG;
+        if (ws.rk[si] <= r_next) {
+          ws.flg[si] |= 1u;
+          fired_local_mask |= (1u << j);
+        }
       }
     }
     __syncwarp(0xFFFFFFFFu);
 
-    // 4. Re-hash right neighbor and non-fired left neighbor (respecting barrier_r!)
-    #pragma unroll
-    for (int j = 0; j < IPT; ++j) {
-      if (q_saved[j] >= 0) {
-        const int p   = base_idx + j;
-        const int psi = warp_pad_idx(p);
-        const int r_nb = static_cast<int>(ws.nx[psi]);
-        if (r_nb >= 0 && ws.br[psi] == 0u) {
-          RankT rk_v;
-          TokT  nt_v;
-          do_lookup(ws.tk[psi], ws.tk[warp_pad_idx(r_nb)], rk_v, nt_v);
-          ws.rk[psi] = rk_v;
-          ws.nt[psi] = nt_v;
-        } else {
-          ws.rk[psi] = NO_MRG;
-        }
-        const int l_nb = static_cast<int>(ws.pv[psi]);
-        if (l_nb >= 0) {
-          const int lsi = warp_pad_idx(l_nb);
-          if (!ws.fired[lsi]) {
-            if (ws.br[lsi] == 0u) {
-              RankT rk_v;
-              TokT  nt_v;
-              do_lookup(ws.tk[lsi], ws.tk[psi], rk_v, nt_v);
-              ws.rk[lsi] = rk_v;
-              ws.nt[lsi] = nt_v;
-            } else {
-              ws.rk[lsi] = NO_MRG;
-            }
+    // 3. Commit disjoint DLL splices & propagate right-hand barrier bit (bit 1 of flg)
+    std::uint32_t f_iter = fired_local_mask;
+    while (f_iter != 0u) {
+      const int j   = __ffs(f_iter) - 1;
+      f_iter &= (f_iter - 1u);
+      const int p   = base_idx + j;
+      const int si  = warp_pad_idx<IPT_SHIFT>(p);
+      const int q   = static_cast<int>(ws.nx[si]);
+      const int qsi = warp_pad_idx<IPT_SHIFT>(q);
+      const std::int16_t ool = ws.nx[qsi];
+      ws.tk[si]  = ws.nt[si];
+      if constexpr (IS_HALO) ws.eb[si] = ws.eb[qsi];
+      ws.flg[si] = static_cast<std::uint8_t>(1u | (ws.flg[qsi] & 2u));
+      ws.nx[si]  = ool;
+      ws.nx[qsi] = DEAD16;
+      ws.rk[qsi] = NO_MRG;
+      if (ool != NIL16) {
+        ws.pv[warp_pad_idx<IPT_SHIFT>(ool)] = static_cast<std::int16_t>(p);
+      } else {
+        ws.tail = p;
+      }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    // 4. Re-hash right neighbor and non-fired left neighbor (deduplicating adjacent fired probes!)
+    f_iter = fired_local_mask;
+    while (f_iter != 0u) {
+      const int j   = __ffs(f_iter) - 1;
+      f_iter &= (f_iter - 1u);
+      const int p   = base_idx + j;
+      const int psi = warp_pad_idx<IPT_SHIFT>(p);
+      const int r_nb = static_cast<int>(ws.nx[psi]);
+      if (r_nb >= 0 && ((ws.flg[psi] & 2u) == 0u)) {
+        RankT rk_v;
+        TokT  nt_v;
+        do_lookup(ws.tk[psi], ws.tk[warp_pad_idx<IPT_SHIFT>(r_nb)], rk_v, nt_v);
+        ws.rk[psi] = rk_v;
+        ws.nt[psi] = nt_v;
+      } else {
+        ws.rk[psi] = NO_MRG;
+      }
+      const int l_nb = static_cast<int>(ws.pv[psi]);
+      if (l_nb >= 0) {
+        const int lsi = warp_pad_idx<IPT_SHIFT>(l_nb);
+        if ((ws.flg[lsi] & 1u) == 0u) {
+          if ((ws.flg[lsi] & 2u) == 0u) {
+            RankT rk_v;
+            TokT  nt_v;
+            do_lookup(ws.tk[lsi], ws.tk[psi], rk_v, nt_v);
+            ws.rk[lsi] = rk_v;
+            ws.nt[lsi] = nt_v;
+          } else {
+            ws.rk[lsi] = NO_MRG;
           }
         }
       }
     }
     __syncwarp(0xFFFFFFFFu);
 
-    #pragma unroll
-    for (int j = 0; j < IPT; ++j) {
-      if (q_saved[j] >= 0) {
-        ws.fired[warp_pad_idx(base_idx + j)] = 0u;
-      }
+    f_iter = fired_local_mask;
+    while (f_iter != 0u) {
+      const int j = __ffs(f_iter) - 1;
+      f_iter &= (f_iter - 1u);
+      ws.flg[warp_pad_idx<IPT_SHIFT>(base_idx + j)] &= ~1u;
     }
     __syncwarp(0xFFFFFFFFu);
   }
 
-  // 5. Warp-level prefix-sum output compaction (zero BlockScan / __syncthreads!)
-  int local_off[IPT];
-  int lane_cnt = 0;
-  #pragma unroll
-  for (int j = 0; j < IPT; ++j) {
-    const int i  = base_idx + j;
-    const int si = warp_pad_idx(i);
-    if (ws.head >= 0 && i < n && ws.nx[si] != DEAD16) {
-      local_off[j] = lane_cnt++;
-    } else {
-      local_off[j] = -1;
+  // 5. Bit-packed warp-level prefix-sum output compaction (0 local arrays, 0 __syncthreads!)
+  if (ws.head < 0) {
+    alive_mask = 0u;
+  } else {
+    std::uint32_t m_chk = alive_mask;
+    while (m_chk != 0u) {
+      const int j = __ffs(m_chk) - 1;
+      m_chk &= (m_chk - 1u);
+      if (ws.nx[warp_pad_idx<IPT_SHIFT>(base_idx + j)] == DEAD16) {
+        alive_mask &= ~(1u << j);
+      }
     }
   }
+  const int lane_cnt = __popc(alive_mask);
 
   int pref = lane_cnt;
   #pragma unroll
@@ -800,28 +905,30 @@ __global__ void bpe_warp_unified_kernel(
 
   if constexpr (IS_HALO) {
     const std::size_t row_base = static_cast<std::size_t>(unit_id) * chunk_stride;
-    #pragma unroll
-    for (int j = 0; j < IPT; ++j) {
-      if (local_off[j] >= 0) {
-        const int i  = base_idx + j;
-        const int si = warp_pad_idx(i);
-        const std::size_t dst = row_base + static_cast<std::size_t>(lane_base + local_off[j]);
-        d_chunk_sb[dst]   = Lm + i;
-        d_chunk_eb[dst]   = Lm + static_cast<int>(ws.eb[si]);
-        d_chunk_toks[dst] = static_cast<std::int32_t>(ws.tk[si]);
-      }
+    std::uint32_t m_out = alive_mask;
+    int k_out = 0;
+    while (m_out != 0u) {
+      const int j  = __ffs(m_out) - 1;
+      m_out &= (m_out - 1u);
+      const int i  = base_idx + j;
+      const int si = warp_pad_idx<IPT_SHIFT>(i);
+      const std::size_t dst = row_base + static_cast<std::size_t>(lane_base + k_out++);
+      d_chunk_sb[dst]   = Lm + i;
+      d_chunk_eb[dst]   = Lm + static_cast<int>(ws.eb[si]);
+      d_chunk_toks[dst] = static_cast<std::int32_t>(ws.tk[si]);
     }
     if (lane == 0) {
       d_chunk_counts[unit_id] = total_out;
     }
   } else {
     std::int32_t* row_out = d_out_tokens + static_cast<std::size_t>(seq_id) * out_stride;
-    #pragma unroll
-    for (int j = 0; j < IPT; ++j) {
-      if (local_off[j] >= 0) {
-        const int si = warp_pad_idx(base_idx + j);
-        row_out[lane_base + local_off[j]] = static_cast<std::int32_t>(ws.tk[si]);
-      }
+    std::uint32_t m_out = alive_mask;
+    int k_out = 0;
+    while (m_out != 0u) {
+      const int j  = __ffs(m_out) - 1;
+      m_out &= (m_out - 1u);
+      const int si = warp_pad_idx<IPT_SHIFT>(base_idx + j);
+      row_out[lane_base + k_out++] = static_cast<std::int32_t>(ws.tk[si]);
     }
     if (zero_tail) {
       for (int col = total_out + lane; col < out_stride; col += 32) {
@@ -838,8 +945,8 @@ __global__ void bpe_warp_unified_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Single-Block On-Chip SRAM BPE Kernel (retained for set_halo_multi_sm(false) ablation,
-// upgraded with Bit-7 Barrier Support & d_batch_max_len atomic update)
+// Single-Block On-Chip SRAM Wavefront BPE Kernel (H_dyn + WavefrontMonoidOp +
+// 16x16 Shared-Memory Wave-0 Seed LUT + Bit-7 Barrier Support)
 // ---------------------------------------------------------------------------
 
 template <int IPT, int IPT_SHIFT>
@@ -847,7 +954,9 @@ __global__ void bpe_sram_v2_kernel(
     const std::uint64_t* __restrict__ d_merge_table,
     std::uint32_t                     table_shift,
     std::uint32_t                     table_mask,
-    const std::uint32_t* __restrict__ d_sym_bits,
+    const std::uint16_t* __restrict__ d_min_use16,
+    const std::uint8_t* __restrict__  d_seed_code,
+    const std::uint64_t* __restrict__ d_seed_lut64,
     const std::uint8_t* __restrict__  d_bytes,
     const std::int64_t* __restrict__  d_byte_offsets,
     const std::uint16_t* __restrict__ d_byte_to_id16,
@@ -870,10 +979,15 @@ __global__ void bpe_sram_v2_kernel(
 
   using BlockScanU32 = cub::BlockScan<std::uint32_t, DNATOK_BLOCK_SIZE>;
   __shared__ typename BlockScanU32::TempStorage scan_storage;
-  __shared__ int sh_warp_min[DNATOK_BLOCK_SIZE >> 5];
+  __shared__ int sh_warp_min[16];
+  __shared__ std::uint8_t  sh_seed_code[256];
+  __shared__ std::uint64_t sh_seed_lut[256];
 
   const int seq_id = blockIdx.x;
   const int tid    = threadIdx.x;
+  sh_seed_code[tid] = d_seed_code[tid];
+  sh_seed_lut[tid]  = d_seed_lut64[tid];
+
   const std::int64_t byte_start = d_byte_offsets[seq_id];
   const std::int64_t byte_end   = d_byte_offsets[seq_id + 1];
   const int n = static_cast<int>(byte_end - byte_start);
@@ -914,11 +1028,27 @@ __global__ void bpe_sram_v2_kernel(
 
   for (int i = tid; i < n; i += DNATOK_BLOCK_SIZE) {
     if (i < n - 1 && ((sh_flags[i] & 2u) == 0u)) {
-      std::uint16_t rk, nt;
-      lookup_pair_compact(d_merge_table, table_shift, table_mask,
-                          sh_tk[i], sh_tk[i + 1], rk, nt);
-      sh_rk[i] = rk;
-      sh_nt[i] = nt;
+      const std::uint8_t ch0 = has_barriers ? (d_bytes[byte_start + i] & 0x7Fu)     : d_bytes[byte_start + i];
+      const std::uint8_t ch1 = has_barriers ? (d_bytes[byte_start + i + 1] & 0x7Fu) : d_bytes[byte_start + i + 1];
+      const std::uint8_t c0  = sh_seed_code[ch0];
+      const std::uint8_t c1  = sh_seed_code[ch1];
+      if (c0 < 15u && c1 < 15u) {
+        const std::uint64_t sv  = sh_seed_lut[(static_cast<int>(c0) << 4) | static_cast<int>(c1)];
+        const std::uint32_t srk = static_cast<std::uint32_t>(sv >> 32);
+        if (srk == NO_MERGE32) {
+          sh_rk[i] = NO_MERGE16;
+          sh_nt[i] = 0u;
+        } else {
+          sh_rk[i] = static_cast<std::uint16_t>(srk);
+          sh_nt[i] = static_cast<std::uint16_t>(sv & 0xFFFFu);
+        }
+      } else {
+        std::uint16_t rk, nt;
+        lookup_pair_compact(d_merge_table, table_shift, table_mask,
+                            sh_tk[i], sh_tk[i + 1], rk, nt);
+        sh_rk[i] = rk;
+        sh_nt[i] = nt;
+      }
     } else {
       sh_rk[i] = NO_MERGE16;
       sh_nt[i] = 0u;
@@ -927,56 +1057,68 @@ __global__ void bpe_sram_v2_kernel(
   sh_dirty[tid] = 1u;
   __syncthreads();
 
-  int my_min = static_cast<int>(NO_MERGE16);
+  int my_min  = static_cast<int>(NO_MERGE16);
+  int my_hdyn = static_cast<int>(NO_MERGE16);
 
   while (true) {
     if (sh_dirty[tid]) {
-      int m = static_cast<int>(NO_MERGE16);
+      int m  = static_cast<int>(NO_MERGE16);
+      int mh = static_cast<int>(NO_MERGE16);
       #pragma unroll
       for (int j = 0; j < IPT; ++j) {
         const int idx = base_idx + j;
         if (idx < n && sh_nx[idx] != DEAD16) {
           const int r = static_cast<int>(sh_rk[idx]);
-          if (r < m) m = r;
+          if (r < static_cast<int>(NO_MERGE16)) {
+            if (r < m) m = r;
+            const int mu = static_cast<int>(__ldg(&d_min_use16[sh_nt[idx]]));
+            if (mu < mh) mh = mu;
+          }
         }
       }
       my_min        = m;
+      my_hdyn       = mh;
       sh_dirty[tid] = 0u;
     }
 
-    const int R = block_min_reduce(my_min, sh_warp_min);
+    int R     = static_cast<int>(NO_MERGE16);
+    int H_dyn = static_cast<int>(NO_MERGE16);
+    block_min2_reduce(my_min, my_hdyn, sh_warp_min, R, H_dyn);
     if (R >= static_cast<int>(NO_MERGE16)) break;
 
-    const std::uint16_t R16 = static_cast<std::uint16_t>(R);
-    const bool is_sym = ((__ldg(&d_sym_bits[R >> 5]) >> (R & 31)) & 1u) != 0u;
+    const int H_lim = (H_dyn <= R) ? (R + 1) : min(H_dyn, static_cast<int>(NO_MERGE16));
+    const std::uint16_t H_val = static_cast<std::uint16_t>(H_lim);
 
-    if (!is_sym) {
-      #pragma unroll
-      for (int j = 0; j < IPT; ++j) {
-        const int p = base_idx + j;
-        if (p < n && sh_nx[p] >= 0 && sh_rk[p] == R16) {
-          sh_flags[p] |= 1u;
-        }
-      }
-    } else {
-      std::uint32_t elems[IPT];
-      std::uint32_t prefs[IPT];
-      #pragma unroll
-      for (int j = 0; j < IPT; ++j) {
-        const int p = base_idx + j;
-        if (p >= n || sh_nx[p] == DEAD16) {
-          elems[j] = 0u;
-        } else if (sh_nx[p] >= 0 && sh_rk[p] == R16) {
-          elems[j] = 1u;
+    std::uint32_t elems[IPT];
+    std::uint32_t prefs[IPT];
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      const int p = base_idx + j;
+      if (p >= n || sh_nx[p] == DEAD16) {
+        elems[j] = 0u;
+      } else {
+        const std::uint16_t rk_p = sh_rk[p];
+        if (rk_p >= H_val) {
+          elems[j] = 4u;
         } else {
-          elems[j] = 2u;
+          const int p_prev = static_cast<int>(sh_pv[p]);
+          const std::uint16_t r_prev = (p_prev >= 0) ? sh_rk[p_prev] : NO_MERGE16;
+          if (rk_p != r_prev) {
+            elems[j] = 4u | ((rk_p < r_prev) ? 2u : 0u) | 1u;
+          } else {
+            elems[j] = 1u;
+          }
         }
       }
-      BlockScanU32(scan_storage).ExclusiveScan(elems, prefs, 0u, SegParityOp());
-      #pragma unroll
-      for (int j = 0; j < IPT; ++j) {
+    }
+    BlockScanU32(scan_storage).InclusiveScan(elems, prefs, WavefrontMonoidOp());
+    #pragma unroll
+    for (int j = 0; j < IPT; ++j) {
+      if (elems[j] != 0u && elems[j] != 4u && ((prefs[j] & 3u) == 3u)) {
         const int p = base_idx + j;
-        if (elems[j] == 1u && ((prefs[j] & 1u) == 0u)) {
+        const int q = static_cast<int>(sh_nx[p]);
+        const std::uint16_t r_next = (q >= 0) ? sh_rk[q] : NO_MERGE16;
+        if (sh_rk[p] <= r_next) {
           sh_flags[p] |= 1u;
         }
       }
@@ -1993,6 +2135,22 @@ public:
     num_sms_        = std::max(1, prop.multiProcessorCount);
     max_optin_smem_ = static_cast<int>(prop.sharedMemPerBlockOptin);
 
+    constexpr int smem_4096 = 11 * 4096 + 256;
+    cudaFuncAttributes fn_attr4{};
+    if (cudaFuncGetAttributes(&fn_attr4, bpe_sram_v2_kernel<16, 4>) == cudaSuccess) {
+      const int avail_dyn4 = max_optin_smem_ - static_cast<int>(fn_attr4.sharedSizeBytes);
+      if (avail_dyn4 >= smem_4096) {
+        if (cudaFuncSetAttribute(
+                bpe_sram_v2_kernel<16, 4>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                smem_4096) != cudaSuccess) {
+          cudaGetLastError();
+        }
+      }
+    } else {
+      cudaGetLastError();
+    }
+
     constexpr int smem_8192 = 11 * 8192 + 256;
     cudaFuncAttributes fn_attr{};
     if (cudaFuncGetAttributes(&fn_attr, bpe_sram_v2_kernel<32, 5>) == cudaSuccess) {
@@ -2047,8 +2205,10 @@ public:
     std::vector<std::uint64_t> h_rule_ab32(std::max(1, num_merges_), 0ULL);
     std::vector<std::uint16_t> h_min_right16(V, NO_MERGE16);
     std::vector<std::uint16_t> h_min_left16(V, NO_MERGE16);
+    std::vector<std::uint16_t> h_min_use16(V, NO_MERGE16);
     std::vector<std::uint32_t> h_min_right32(V, NO_MERGE32);
     std::vector<std::uint32_t> h_min_left32(V, NO_MERGE32);
+    std::vector<std::uint32_t> h_min_use32(V, NO_MERGE32);
 
     for (const auto& r : vocab_.rules) {
       if (r.id_a == r.id_b) {
@@ -2067,6 +2227,68 @@ public:
         if (rk16 < h_min_left16[r.id_a])  h_min_left16[r.id_a]  = rk16;
       }
     }
+    for (std::size_t tid = 0; tid < V; ++tid) {
+      h_min_use32[tid] = std::min(h_min_left32[tid], h_min_right32[tid]);
+      if (use_compact_) {
+        h_min_use16[tid] = std::min(h_min_left16[tid], h_min_right16[tid]);
+      }
+    }
+
+    // Build 16x16 Shared-Memory Wave-0 Dimer Seed LUT (codes 0..14 = top 15 single-byte tokens)
+    std::vector<std::int32_t> seed_class_tok;
+    seed_class_tok.reserve(15);
+    auto try_add_seed_tok = [&](std::int32_t tid) {
+      if (tid < 0 || tid >= static_cast<std::int32_t>(V) || tid == safe_unmapped_id) return;
+      if (seed_class_tok.size() >= 15) return;
+      for (std::int32_t existing : seed_class_tok) {
+        if (existing == tid) return;
+      }
+      seed_class_tok.push_back(tid);
+    };
+    const std::uint8_t priority_bytes[] = {
+        'A', 'C', 'G', 'T', 'N',
+        'a', 'c', 'g', 't', 'n',
+        0xE2u, 0x96u, 0x81u, '_', '-'
+    };
+    for (std::uint8_t pb : priority_bytes) {
+      try_add_seed_tok(lut32[pb]);
+    }
+    for (const auto& r : vocab_.rules) {
+      if (seed_class_tok.size() >= 15) break;
+      if (vocab_.id_to_token[r.id_a].size() == 1) try_add_seed_tok(r.id_a);
+      if (vocab_.id_to_token[r.id_b].size() == 1) try_add_seed_tok(r.id_b);
+    }
+    std::vector<std::uint8_t> h_seed_code(256, 15u);
+    for (int b = 0; b < 256; ++b) {
+      for (std::size_t c = 0; c < seed_class_tok.size(); ++c) {
+        if (lut32[b] == seed_class_tok[c]) {
+          h_seed_code[b] = static_cast<std::uint8_t>(c);
+          break;
+        }
+      }
+    }
+    std::vector<std::uint64_t> h_seed_lut64(
+        256, static_cast<std::uint64_t>(NO_MERGE32) << 32);
+    for (auto it = vocab_.rules.rbegin(); it != vocab_.rules.rend(); ++it) {
+      int c0 = -1, c1 = -1;
+      for (std::size_t c = 0; c < seed_class_tok.size(); ++c) {
+        if (it->id_a == seed_class_tok[c]) c0 = static_cast<int>(c);
+        if (it->id_b == seed_class_tok[c]) c1 = static_cast<int>(c);
+      }
+      if (c0 >= 0 && c1 >= 0) {
+        h_seed_lut64[(c0 << 4) | c1] =
+            (static_cast<std::uint64_t>(it->rank) << 32) |
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(it->new_id));
+      }
+    }
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_seed_code_, 256 * sizeof(std::uint8_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_seed_code_, h_seed_code.data(),
+                                 256 * sizeof(std::uint8_t),
+                                 cudaMemcpyHostToDevice));
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_seed_lut64_, 256 * sizeof(std::uint64_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_seed_lut64_, h_seed_lut64.data(),
+                                 256 * sizeof(std::uint64_t),
+                                 cudaMemcpyHostToDevice));
 
     DNATOK_CHECK_CUDA(cudaMalloc(&d_sym_bits_, h_sym_bits.size() * sizeof(std::uint32_t)));
     DNATOK_CHECK_CUDA(cudaMemcpy(d_sym_bits_, h_sym_bits.data(),
@@ -2083,6 +2305,10 @@ public:
                                  cudaMemcpyHostToDevice));
     DNATOK_CHECK_CUDA(cudaMalloc(&d_min_left32_, V * sizeof(std::uint32_t)));
     DNATOK_CHECK_CUDA(cudaMemcpy(d_min_left32_, h_min_left32.data(),
+                                 V * sizeof(std::uint32_t),
+                                 cudaMemcpyHostToDevice));
+    DNATOK_CHECK_CUDA(cudaMalloc(&d_min_use32_, V * sizeof(std::uint32_t)));
+    DNATOK_CHECK_CUDA(cudaMemcpy(d_min_use32_, h_min_use32.data(),
                                  V * sizeof(std::uint32_t),
                                  cudaMemcpyHostToDevice));
 
@@ -2124,6 +2350,10 @@ public:
                                    cudaMemcpyHostToDevice));
       DNATOK_CHECK_CUDA(cudaMalloc(&d_min_left_rule_, V * sizeof(std::uint16_t)));
       DNATOK_CHECK_CUDA(cudaMemcpy(d_min_left_rule_, h_min_left16.data(),
+                                   V * sizeof(std::uint16_t),
+                                   cudaMemcpyHostToDevice));
+      DNATOK_CHECK_CUDA(cudaMalloc(&d_min_use16_, V * sizeof(std::uint16_t)));
+      DNATOK_CHECK_CUDA(cudaMemcpy(d_min_use16_, h_min_use16.data(),
                                    V * sizeof(std::uint16_t),
                                    cudaMemcpyHostToDevice));
     }
@@ -2211,9 +2441,13 @@ public:
     safe_free(d_rule_ab_);
     safe_free(d_min_right_rule_);
     safe_free(d_min_left_rule_);
+    safe_free(d_min_use16_);
     safe_free(d_rule_ab32_);
     safe_free(d_min_right32_);
     safe_free(d_min_left32_);
+    safe_free(d_min_use32_);
+    safe_free(d_seed_code_);
+    safe_free(d_seed_lut64_);
     safe_free(d_str_table_);
     safe_free(d_str_pool_);
   }
@@ -2550,36 +2784,42 @@ private:
     ensure_output_workspace(B, out_cols);
     const int out_stride = static_cast<int>(ws_out_tokens_.size(1));
 
-    // Occupancy-aware multi-tier GPU BPE dispatch (when enable_halo_multi_sm_ == true):
-    //   1. Zero-halo 1-CTA-per-sequence shared-memory DLL (`launch_sram_tier`) whenever
-    //      `use_compact_` holds and either:
-    //        - `T_max <= 256` and `B < 8 * num_sms_` (gives 4-8 warps/seq, 1 item/thread),
-    //        - `T_max <= 1024` and `B <= 2` (single-CTA launch avoids 3-kernel stitch overhead), or
-    //        - `T_max <= 2048` and `B` already saturates the SMs (`B >= num_sms_` for H=32
-    //          [33% halo], or `B >= max(1, num_sms_/4)` for H=64 [100% halo]).
-    //   2. Short-read 1-warp-per-sequence (`launch_warp_direct`) for huge short-read batches
-    //      (`T_max <= 256` and `B >= 8 * num_sms_`, or wide vocabularies `V > 65,534`).
-    //   3. Multi-SM overlapping warp-halo windows (`run_warp_halo_multi_sm`) for small batches
-    //      at medium length (`B < min_sram_B`) and all long contigs (`T_max > 2048` up to 131+ kbp).
+    // Occupancy-aware multi-tier Wavefront GPU BPE dispatch (when enable_halo_multi_sm_ == true):
+    //   1. Wide-vocabulary (`!use_compact_`, V > 65,534) or ultra-large short-read batches
+    //      (`T_max <= 256 && B >= num_sms_ * 64`): 1-warp-per-sequence Wavefront engine
+    //      (`launch_warp_direct`, IPT in {8, 16, 32}, 0 __syncthreads(), 3-ballot (x, v, f) monoid).
+    //   2. Zero-halo 1-CTA-per-sequence (8 warps/seq, IPT in {2, 4, 8, 16, 32}) Wavefront SRAM DLL
+    //      (`launch_sram_tier`, H_dyn + WavefrontMonoidOp + 16x16 Wave-0 Seed LUT) for all compact
+    //      vocabularies up to `T_max <= 4,160` (covering 4,096-bp contigs plus UTF-8 `▁` prefix bytes
+    //      with 1 kernel launch and zero halo/stitch overhead, and up to `8,192` bp when H=64 and B>=2).
+    //   3. Multi-SM overlapping warp-halo windows (`run_warp_halo_multi_sm`, adaptive IPT in {8, 16})
+    //      for all long contigs (`T_max > max_zero_halo_T` up to 131+ kbp, and wide-vocab `T_max > 1024`).
     if (enable_halo_multi_sm_) {
-      const int halo_w = (vocab_.max_operand_len <= 32) ? 32 : 64;
-      const int min_sram_B = (halo_w == 64) ? std::max(1, num_sms_ / 4) : std::max(1, num_sms_);
-      const bool prefer_zero_halo_sram =
-          use_compact_ && (
-              (T_max <= 256 && B < num_sms_ * 8) ||
-              (T_max <= 1024 && B <= 2) ||
-              (T_max <= 2048 && B >= min_sram_B)
-          );
-      if (prefer_zero_halo_sram) {
+      if (!use_compact_) {
+        if (T_max <= 1024) {
+          launch_warp_direct(d_bytes_ptr, d_offs_ptr, B, T_max, has_barriers,
+                             out_stride, d_max_len, zero_tail, stream);
+        } else {
+          run_warp_halo_multi_sm(slot, d_bytes_ptr, d_offs_ptr, B, T_max,
+                                 has_barriers, out_stride, d_gap_cnt, d_max_len,
+                                 zero_tail, stream);
+        }
+        return;
+      }
+      if (T_max <= 256 && B >= num_sms_ * 64) {
+        launch_warp_direct(d_bytes_ptr, d_offs_ptr, B, T_max, has_barriers,
+                           out_stride, d_max_len, zero_tail, stream);
+        return;
+      }
+      const int max_zero_halo_T =
+          supports_sram_8192_
+              ? ((vocab_.max_operand_len > 32 && B >= 2) ? 8192 : 4160)
+              : 4096;
+      if (T_max <= max_zero_halo_T) {
         launch_sram_tier(d_bytes_ptr, d_offs_ptr, B, T_max, has_barriers,
                          ws_out_tokens_.data_ptr<std::int32_t>(),
                          ws_out_lengths_.data_ptr<std::int32_t>(),
                          out_stride, d_max_len, zero_tail, stream);
-        return;
-      }
-      if (T_max <= 256) {
-        launch_warp_direct(d_bytes_ptr, d_offs_ptr, B, has_barriers,
-                           out_stride, d_max_len, zero_tail, stream);
         return;
       }
       run_warp_halo_multi_sm(slot, d_bytes_ptr, d_offs_ptr, B, T_max,
@@ -2603,25 +2843,29 @@ private:
     }
   }
 
-  void launch_warp_direct(const std::uint8_t* d_bytes_ptr,
-                          const std::int64_t* d_offs_ptr,
-                          int B, bool has_barriers,
-                          int out_stride, std::int32_t* d_max_len,
-                          bool zero_tail, cudaStream_t stream) {
-    const int target_blocks = std::max(1, num_sms_ * 2);
-    const int warps_per_cta = std::clamp((B + target_blocks - 1) / target_blocks, 1, 8);
+  template <int IPT, int IPT_SHIFT>
+  void launch_warp_direct_typed(const std::uint8_t* d_bytes_ptr,
+                                const std::int64_t* d_offs_ptr,
+                                int B, bool has_barriers,
+                                int out_stride, std::int32_t* d_max_len,
+                                bool zero_tail, int max_warps_cap,
+                                cudaStream_t stream) {
+    constexpr int PAD_W = 32 * (IPT + 1);
+    const int target_blocks = std::max(1, num_sms_ * 3);
+    const int warps_per_cta = std::clamp((B + target_blocks - 1) / target_blocks, 1, max_warps_cap);
     const int num_blocks    = (B + warps_per_cta - 1) / warps_per_cta;
     const dim3 grid(num_blocks);
     const dim3 block(warps_per_cta * 32);
 
     if (use_compact_) {
-      using SmT = WarpBpeSmem<std::uint16_t, std::uint16_t, true, false>;
+      using SmT = WarpBpeSmem<std::uint16_t, std::uint16_t, true, false, PAD_W>;
       const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
-      bpe_warp_unified_kernel<std::uint16_t, std::uint16_t, true, false>
+      bpe_warp_unified_kernel<std::uint16_t, std::uint16_t, true, false, IPT, IPT_SHIFT>
           <<<grid, block, smem, stream>>>(
               d_compact_table_, d_wide_table_, table_shift32_, table_mask_,
               d_sym_bits_, d_rule_ab_, d_rule_ab32_,
-              d_min_right_rule_, d_min_left_rule_,
+              d_min_right_rule_, d_min_left_rule_, d_min_use16_,
+              d_seed_code_, d_seed_lut64_,
               d_str_table_, str_shift_, str_mask_, d_str_pool_,
               vocab_.max_operand_len,
               d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers, B,
@@ -2630,13 +2874,14 @@ private:
               ws_out_lengths_.data_ptr<std::int32_t>(),
               out_stride, d_max_len, zero_tail);
     } else {
-      using SmT = WarpBpeSmem<std::int32_t, std::uint32_t, false, false>;
+      using SmT = WarpBpeSmem<std::int32_t, std::uint32_t, false, false, PAD_W>;
       const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
-      bpe_warp_unified_kernel<std::int32_t, std::uint32_t, false, false>
+      bpe_warp_unified_kernel<std::int32_t, std::uint32_t, false, false, IPT, IPT_SHIFT>
           <<<grid, block, smem, stream>>>(
               d_compact_table_, d_wide_table_, table_shift64_, table_mask_,
               d_sym_bits_, d_rule_ab_, d_rule_ab32_,
-              d_min_right32_, d_min_left32_,
+              d_min_right32_, d_min_left32_, d_min_use32_,
+              d_seed_code_, d_seed_lut64_,
               d_str_table_, str_shift_, str_mask_, d_str_pool_,
               vocab_.max_operand_len,
               d_bytes_ptr, d_offs_ptr, d_byte_to_id32_, has_barriers, B,
@@ -2644,6 +2889,24 @@ private:
               ws_out_tokens_.data_ptr<std::int32_t>(),
               ws_out_lengths_.data_ptr<std::int32_t>(),
               out_stride, d_max_len, zero_tail);
+    }
+  }
+
+  void launch_warp_direct(const std::uint8_t* d_bytes_ptr,
+                          const std::int64_t* d_offs_ptr,
+                          int B, int T_max, bool has_barriers,
+                          int out_stride, std::int32_t* d_max_len,
+                          bool zero_tail, cudaStream_t stream) {
+    if (T_max <= 256) {
+      launch_warp_direct_typed<8, 3>(d_bytes_ptr, d_offs_ptr, B, has_barriers,
+                                     out_stride, d_max_len, zero_tail, 8, stream);
+    } else if (T_max <= 512) {
+      launch_warp_direct_typed<16, 4>(d_bytes_ptr, d_offs_ptr, B, has_barriers,
+                                      out_stride, d_max_len, zero_tail, 4, stream);
+    } else {
+      launch_warp_direct_typed<32, 5>(d_bytes_ptr, d_offs_ptr, B, has_barriers,
+                                      out_stride, d_max_len, zero_tail,
+                                      use_compact_ ? 3 : 2, stream);
     }
   }
 
@@ -2656,15 +2919,20 @@ private:
                               std::int32_t* d_max_len,
                               bool zero_tail,
                               cudaStream_t stream) {
-    // Choose (W, HALO) with W + 2*HALO <= 256 so every chunk fits in 1 warp (32 lanes x 8 IPT)!
-    //   - max_operand_len <= 32: HALO = 32, W = 192 (or 128 when B*ceil(T/192) < 2*num_sms_)
-    //   - max_operand_len >  32: HALO = 64, W = 128 (128 + 2*64 = 256, full 64-bp halo for GENA-LM!)
-    const int HALO = (vocab_.max_operand_len <= 32) ? 32 : 64;
-    int W = (HALO == 32) ? 192 : 128;
-    if (HALO == 32 && B * ((T_max + 191) / 192) < num_sms_ * 4) {
+    // Adaptive warp-halo window sizing (IPT=8 / MAX_CHUNK_T=256 vs IPT=16 / MAX_CHUNK_T=512):
+    //   - When total work spans >= 2*num_sms_ chunks at 512-byte width, use MAX_CHUNK_T=512
+    //     (W=448 for H=32 [14% halo!], W=384 for H=64 [33% halo vs 100% previously!]).
+    //   - When B is small and T_max is moderate (e.g. 1 x 4096), use MAX_CHUNK_T=256
+    //     (W=128..192) to expose fine-grained chunk parallelism across all SMs.
+    const int HALO  = (vocab_.max_operand_len <= 32) ? 32 : 64;
+    const int W512  = 512 - 2 * HALO;  // 448 (H=32) or 384 (H=64)
+    const bool use_wide_chunk =
+        (B * ((T_max + W512 - 1) / W512) >= num_sms_ * 2);
+    const int MAX_CHUNK_T = use_wide_chunk ? 512 : 256;
+    int W = use_wide_chunk ? W512 : ((HALO == 32) ? 192 : 128);
+    if (!use_wide_chunk && HALO == 32 && B * ((T_max + 191) / 192) < num_sms_ * 4) {
       W = 128;
     }
-    constexpr int MAX_CHUNK_T = 256;
 
     std::vector<std::int32_t> h_seq_cstart(B, 0);
     std::vector<std::int32_t> h_seq_ccount(B, 0);
@@ -2767,46 +3035,60 @@ private:
     std::int32_t* d_c_Rm       = d_mp + 2 * B + 2 * num_chunks;
 
     // Phase 1: Dynamic warps_per_cta spreads small chunk grids across ALL SMs (48 to 160+ SMs)!
-    const int target_blocks = std::max(1, num_sms_ * 3);
-    const int warps_per_cta = std::clamp((num_chunks + target_blocks - 1) / target_blocks, 1, 8);
-    const int num_blocks    = (num_chunks + warps_per_cta - 1) / warps_per_cta;
+    const int max_halo_warps = use_wide_chunk ? 4 : 8;
+    const int target_blocks  = std::max(1, num_sms_ * 3);
+    const int warps_per_cta  = std::clamp((num_chunks + target_blocks - 1) / target_blocks, 1, max_halo_warps);
+    const int num_blocks     = (num_chunks + warps_per_cta - 1) / warps_per_cta;
     const dim3 grid(num_blocks);
     const dim3 block(warps_per_cta * 32);
 
-    if (use_compact_) {
-      using SmT = WarpBpeSmem<std::uint16_t, std::uint16_t, true, true>;
-      const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
-      bpe_warp_unified_kernel<std::uint16_t, std::uint16_t, true, true>
-          <<<grid, block, smem, stream>>>(
-              d_compact_table_, d_wide_table_, table_shift32_, table_mask_,
-              d_sym_bits_, d_rule_ab_, d_rule_ab32_,
-              d_min_right_rule_, d_min_left_rule_,
-              d_str_table_, str_shift_, str_mask_, d_str_pool_,
-              vocab_.max_operand_len,
-              d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers, num_chunks,
-              d_c_seq, d_c_Lm, d_c_Rm,
-              ws_chunk_sb_.data_ptr<std::int32_t>(),
-              ws_chunk_eb_.data_ptr<std::int32_t>(),
-              ws_chunk_toks_.data_ptr<std::int32_t>(),
-              ws_chunk_counts_.data_ptr<std::int32_t>(),
-              chunk_stride, nullptr, nullptr, 0, nullptr, false);
+    auto launch_halo_phase1 = [&](auto ipt_tag, auto shift_tag) {
+      constexpr int IPT       = decltype(ipt_tag)::value;
+      constexpr int IPT_SHIFT = decltype(shift_tag)::value;
+      constexpr int PAD_W     = 32 * (IPT + 1);
+      if (use_compact_) {
+        using SmT = WarpBpeSmem<std::uint16_t, std::uint16_t, true, true, PAD_W>;
+        const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
+        bpe_warp_unified_kernel<std::uint16_t, std::uint16_t, true, true, IPT, IPT_SHIFT>
+            <<<grid, block, smem, stream>>>(
+                d_compact_table_, d_wide_table_, table_shift32_, table_mask_,
+                d_sym_bits_, d_rule_ab_, d_rule_ab32_,
+                d_min_right_rule_, d_min_left_rule_, d_min_use16_,
+                d_seed_code_, d_seed_lut64_,
+                d_str_table_, str_shift_, str_mask_, d_str_pool_,
+                vocab_.max_operand_len,
+                d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers, num_chunks,
+                d_c_seq, d_c_Lm, d_c_Rm,
+                ws_chunk_sb_.data_ptr<std::int32_t>(),
+                ws_chunk_eb_.data_ptr<std::int32_t>(),
+                ws_chunk_toks_.data_ptr<std::int32_t>(),
+                ws_chunk_counts_.data_ptr<std::int32_t>(),
+                chunk_stride, nullptr, nullptr, 0, nullptr, false);
+      } else {
+        using SmT = WarpBpeSmem<std::int32_t, std::uint32_t, false, true, PAD_W>;
+        const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
+        bpe_warp_unified_kernel<std::int32_t, std::uint32_t, false, true, IPT, IPT_SHIFT>
+            <<<grid, block, smem, stream>>>(
+                d_compact_table_, d_wide_table_, table_shift64_, table_mask_,
+                d_sym_bits_, d_rule_ab_, d_rule_ab32_,
+                d_min_right32_, d_min_left32_, d_min_use32_,
+                d_seed_code_, d_seed_lut64_,
+                d_str_table_, str_shift_, str_mask_, d_str_pool_,
+                vocab_.max_operand_len,
+                d_bytes_ptr, d_offs_ptr, d_byte_to_id32_, has_barriers, num_chunks,
+                d_c_seq, d_c_Lm, d_c_Rm,
+                ws_chunk_sb_.data_ptr<std::int32_t>(),
+                ws_chunk_eb_.data_ptr<std::int32_t>(),
+                ws_chunk_toks_.data_ptr<std::int32_t>(),
+                ws_chunk_counts_.data_ptr<std::int32_t>(),
+                chunk_stride, nullptr, nullptr, 0, nullptr, false);
+      }
+    };
+
+    if (use_wide_chunk) {
+      launch_halo_phase1(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
     } else {
-      using SmT = WarpBpeSmem<std::int32_t, std::uint32_t, false, true>;
-      const int smem = warps_per_cta * static_cast<int>(sizeof(SmT));
-      bpe_warp_unified_kernel<std::int32_t, std::uint32_t, false, true>
-          <<<grid, block, smem, stream>>>(
-              d_compact_table_, d_wide_table_, table_shift64_, table_mask_,
-              d_sym_bits_, d_rule_ab_, d_rule_ab32_,
-              d_min_right32_, d_min_left32_,
-              d_str_table_, str_shift_, str_mask_, d_str_pool_,
-              vocab_.max_operand_len,
-              d_bytes_ptr, d_offs_ptr, d_byte_to_id32_, has_barriers, num_chunks,
-              d_c_seq, d_c_Lm, d_c_Rm,
-              ws_chunk_sb_.data_ptr<std::int32_t>(),
-              ws_chunk_eb_.data_ptr<std::int32_t>(),
-              ws_chunk_toks_.data_ptr<std::int32_t>(),
-              ws_chunk_counts_.data_ptr<std::int32_t>(),
-              chunk_stride, nullptr, nullptr, 0, nullptr, false);
+      launch_halo_phase1(std::integral_constant<int, 8>{}, std::integral_constant<int, 3>{});
     }
 
     // Fast 256-thread GPU seam stitch across all B sequences
@@ -2865,31 +3147,36 @@ private:
     if (T_max <= 512) {
       constexpr int smem = 11 * 512 + 256;
       bpe_sram_v2_kernel<2, 1><<<grid, block, smem, stream>>>(
-          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_compact_table_, table_shift32_, table_mask_,
+          d_min_use16_, d_seed_code_, d_seed_lut64_,
           d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
           d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
     } else if (T_max <= 1024) {
       constexpr int smem = 11 * 1024 + 256;
       bpe_sram_v2_kernel<4, 2><<<grid, block, smem, stream>>>(
-          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_compact_table_, table_shift32_, table_mask_,
+          d_min_use16_, d_seed_code_, d_seed_lut64_,
           d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
           d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
     } else if (T_max <= 2048) {
       constexpr int smem = 11 * 2048 + 256;
       bpe_sram_v2_kernel<8, 3><<<grid, block, smem, stream>>>(
-          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_compact_table_, table_shift32_, table_mask_,
+          d_min_use16_, d_seed_code_, d_seed_lut64_,
           d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
           d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
     } else if (T_max <= 4096) {
       constexpr int smem = 11 * 4096 + 256;
       bpe_sram_v2_kernel<16, 4><<<grid, block, smem, stream>>>(
-          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_compact_table_, table_shift32_, table_mask_,
+          d_min_use16_, d_seed_code_, d_seed_lut64_,
           d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
           d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
     } else {
       constexpr int smem = 11 * 8192 + 256;
       bpe_sram_v2_kernel<32, 5><<<grid, block, smem, stream>>>(
-          d_compact_table_, table_shift32_, table_mask_, d_sym_bits_,
+          d_compact_table_, table_shift32_, table_mask_,
+          d_min_use16_, d_seed_code_, d_seed_lut64_,
           d_bytes_ptr, d_offs_ptr, d_byte_to_id16_, has_barriers,
           d_out_toks, d_out_lens, out_stride, d_max_len, zero_tail);
     }
@@ -3037,9 +3324,13 @@ private:
   std::uint32_t* d_rule_ab_        = nullptr;
   std::uint16_t* d_min_right_rule_ = nullptr;
   std::uint16_t* d_min_left_rule_  = nullptr;
+  std::uint16_t* d_min_use16_      = nullptr;
   std::uint64_t* d_rule_ab32_      = nullptr;
   std::uint32_t* d_min_right32_    = nullptr;
   std::uint32_t* d_min_left32_     = nullptr;
+  std::uint32_t* d_min_use32_      = nullptr;
+  std::uint8_t*  d_seed_code_      = nullptr;
+  std::uint64_t* d_seed_lut64_     = nullptr;
   SubstrSlot*    d_str_table_      = nullptr;
   std::uint8_t*  d_str_pool_       = nullptr;
 

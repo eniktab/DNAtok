@@ -307,3 +307,56 @@ def test_finite_margin_counterexample_acgtagcat():
     assert torch.equal(got["input_ids"].cpu(), ref["input_ids"].cpu())
 
 
+def test_cosci_duplicate_output_wavefront_acgtt():
+    """Mechanically verify Co-Scientist Section 1.1 adversarial duplicate-output
+    token counterexample (`ACGTT` under R0:A+C->AC, R1:C+G->CG, R2:A+CG->ACG,
+    R3:ACG+T->ACGT, R4:AC+G->ACG, R5:T+T->TT, where R2 and R4 both mint `ACG`
+    and R3 uses `ACG` at rank 3 < 4). Must produce `['ACGT', 'T']` rather than
+    `['ACG', 'TT']` across forced-GPU direct, SRAM, and multi-SM halo tiers."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from transformers import PreTrainedTokenizerFast
+    from dna_tokenizer import DNATok
+
+    vocab = {
+        "[UNK]": 0, "[PAD]": 1, "A": 2, "C": 3, "G": 4, "T": 5, "N": 6,
+        "AC": 7, "CG": 8, "ACG": 9, "ACGT": 10, "TT": 11,
+    }
+    for i in range(12, 112):
+        vocab[f"[SP{i}]"] = i
+    merges = [
+        ("A", "C"),
+        ("C", "G"),
+        ("A", "CG"),
+        ("ACG", "T"),
+        ("AC", "G"),
+        ("T", "T"),
+    ]
+    tok_obj = Tokenizer(BPE(vocab=vocab, merges=merges, unk_token="[UNK]"))
+    hf = PreTrainedTokenizerFast(tokenizer_object=tok_obj, unk_token="[UNK]", pad_token="[PAD]")
+
+    ref_5 = [hf.convert_ids_to_tokens(i) for i in hf.encode("ACGTT", add_special_tokens=False)]
+    assert ref_5 == ["ACGT", "T"]
+
+    dna = DNATok.from_tokenizer(hf, normalize_case=False, handle_invalid_chars=False)
+    if dna.bpe_backend is not None:
+        dna.bpe_backend.set_force_gpu(True)
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    test_batches = [
+        ["ACGTT"],
+        ["ACGTT", "ACGTTTT", "AACGTT", "ACGTT" * 60],
+        ["ACGTT"] * 3200,               # exercises launch_warp_direct IPT=8 (B >= 64*num_sms)
+        ["ACGTT" * 95] * 64,            # exercises launch_sram_tier IPT=2 (L=475)
+        ["ACGTT" * 195] * 64,           # exercises launch_sram_tier IPT=4 (L=975)
+        ["ACGTT" * 200, "T" * 999, "ACGTT" * 900],  # exercises IPT=8 multi-SM halo (L=4500 > 4160)
+        ["ACGTT" * 900] * 16,           # exercises IPT=16 wide-chunk halo (W=448, L=4500)
+    ]
+    for batch in test_batches:
+        ids_g, msk_g = dna.encode_batch_to_device(batch, device=dev)
+        ref_enc = hf(batch, add_special_tokens=False, padding=True, return_tensors="pt")
+        assert torch.equal(ids_g.cpu(), ref_enc["input_ids"].cpu())
+        assert torch.equal(msk_g.cpu().long(), ref_enc["attention_mask"].cpu().long())
+
+
+
