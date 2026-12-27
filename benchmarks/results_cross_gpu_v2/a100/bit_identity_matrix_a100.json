@@ -1,0 +1,1187 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-27T17:15:49Z",
+    "hostname": "gadi-dgx-a100-0002.gadi.nci.org.au",
+    "cpu_arch": "x86_64",
+    "gpu_name": "NVIDIA A100-SXM4-80GB",
+    "gpu_sms": 108,
+    "gpu_capability": [
+      8,
+      0
+    ],
+    "python": "3.12.3",
+    "torch": "2.10.0a0+b558c986e8.nv25.11",
+    "dnatok_force_gpu_bpe": "1",
+    "elapsed_sec": 64.03
+  },
+  "summary": {
+    "n_configurations": 19,
+    "n_settings": 7,
+    "total_config_setting_cells": 133,
+    "total_sequences_verified": 24434,
+    "total_tokens_verified": 12495962,
+    "total_mismatches": 0,
+    "all_bit_identical": true
+  },
+  "per_configuration": [
+    {
+      "spec": "DNABERT2_117M",
+      "display": "DNABERT-2 (117M)",
+      "family": "DNABERT-2",
+      "regime": "BPE",
+      "vocab_size": 4096,
+      "backend": "CUDA_BPE_v2(merges=4087)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 292079,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 248207,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 15954,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0283bec085ca4ee741d6192c5a1054a33ee507643a8827c8ed619d067c8c5877"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "c2072c3e535fe5bd4248230e8f7628d1f059847ad7a5f142d35972f7c5d4a5ae"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "dd0516adcc3b70c63e730fff278f65551abd8a2ee696d4a48ddd13ce1084fcb4"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 3239,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7f574e789c2335c47f3b02d63ba7dcbb726782527584130e45db0994d4501945"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 7941,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "009520c947ef702af30ef6c094d28cc4a43b15773837dbedbd991d7ba1f8b1b3"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2402,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "30a246fb7c9b38cba58475e4c44d1be6948c33575204f12a973c9e9e5eabb712"
+        }
+      }
+    },
+    {
+      "spec": "DNABERT_S",
+      "display": "DNABERT-S (117M)",
+      "family": "DNABERT-S",
+      "regime": "BPE",
+      "vocab_size": 4096,
+      "backend": "CUDA_BPE_v2(merges=4087)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 292079,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 248207,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 15954,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0283bec085ca4ee741d6192c5a1054a33ee507643a8827c8ed619d067c8c5877"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "c2072c3e535fe5bd4248230e8f7628d1f059847ad7a5f142d35972f7c5d4a5ae"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "dd0516adcc3b70c63e730fff278f65551abd8a2ee696d4a48ddd13ce1084fcb4"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 3239,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7f574e789c2335c47f3b02d63ba7dcbb726782527584130e45db0994d4501945"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 7941,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "009520c947ef702af30ef6c094d28cc4a43b15773837dbedbd991d7ba1f8b1b3"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2402,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "30a246fb7c9b38cba58475e4c44d1be6948c33575204f12a973c9e9e5eabb712"
+        }
+      }
+    },
+    {
+      "spec": "GROVER",
+      "display": "GROVER (86M)",
+      "family": "GROVER",
+      "regime": "BPE",
+      "vocab_size": 610,
+      "backend": "CUDA_BPE_v2(merges=604)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 364837,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 313308,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 20080,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "a8ac99fc9c32591a95fe54dcc5883a4adf07d5d0b1c0bf93ce64a4ac1b522295"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e7af0f7ebb7cfdb7802676c74f8f543172df3ebaeaf819d98412f47842861c3f"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e4b029d499577373687bccf174628bcb70523edec63d23209e59e97722b30166"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 4070,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "8ffcf8def1c6ed7222c19168ab6aaf59cbedf2aed7ff2ada0a7c8918c8292868"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 10004,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "d3572ce69b5e6390a9c70ababee9654820d57d0a0d55cdff8db04eba611f810e"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 3039,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "c4050f9213ab965962811dbfe7369efa7dff2ae653353fd8edd1d40b638243d0"
+        }
+      }
+    },
+    {
+      "spec": "GENA_LM_BERT_t2t",
+      "display": "GENA-LM (111M)",
+      "family": "GENA-LM",
+      "regime": "BPE",
+      "vocab_size": 32000,
+      "backend": "CUDA_BPE_v2(merges=31982)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 221637,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 183836,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 12736,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "c269385391c26c5f85b7a313470fbdf26cbd99c826e10756e82f9b6e13847ccc"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "2d304aefe0e02cf2ac38ca987be086f3bc93a49d145ff1382c715c90f2b5b87b"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e341375919bc6903435f1bb9b1bafc6364c94514d6b78389e94cc9bf0ecfec0a"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 2468,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "3ea7dd606f9bfab98d4656b6de16920dbc979186664a8efe9534a1cacef653c9"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 6332,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e382cf1c2e8dbc9e925733deccd7e6060e90248cae9d3024a1067487c558b429"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 1929,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "5f9828296232d3462aaeb6f5a7a1b00f464c131a473949d6584f95b485bdfd22"
+        }
+      }
+    },
+    {
+      "spec": "GenomeOcean_100M",
+      "display": "GenomeOcean (100M)",
+      "family": "GenomeOcean",
+      "regime": "BPE",
+      "vocab_size": 4096,
+      "backend": "CUDA_BPE_v2(merges=4086)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 308231,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 262514,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 16946,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "b922997e3996f4a5ae3b8592adfc8cfe74083c2a6dce3cff6df4d9dfc7331d5c"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7a1b4182249f283ff7f6105c0612f856be1225cb245121e7470d4c4d6ebae1e2"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7e26a2d897f29d50049a02c0a07bcd87119b31f22f63449012d8dee7cf469c9e"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 3424,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "cd7fc9e894a9a941c8a0b84fe382b1cbc577ac54945c4bc197eaa70fb4451d97"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 8437,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "ca21deff51712480312f8cafbbc5216330a83c0aabaaa6358b0227b2a86044ac"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2574,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "201e59b6d2102121a40d1d901733da8af85337bbc5ebac5e0c909e4edc7f5bcf"
+        }
+      }
+    },
+    {
+      "spec": "Mistral_DNA_138M",
+      "display": "Mistral-DNA (138M)",
+      "family": "Mistral-DNA",
+      "regime": "BPE",
+      "vocab_size": 4096,
+      "backend": "CUDA_BPE_v2(merges=4087)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 292079,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 248207,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 15954,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0283bec085ca4ee741d6192c5a1054a33ee507643a8827c8ed619d067c8c5877"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "c2072c3e535fe5bd4248230e8f7628d1f059847ad7a5f142d35972f7c5d4a5ae"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "dd0516adcc3b70c63e730fff278f65551abd8a2ee696d4a48ddd13ce1084fcb4"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 3239,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7f574e789c2335c47f3b02d63ba7dcbb726782527584130e45db0994d4501945"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 7941,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "009520c947ef702af30ef6c094d28cc4a43b15773837dbedbd991d7ba1f8b1b3"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2402,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "30a246fb7c9b38cba58475e4c44d1be6948c33575204f12a973c9e9e5eabb712"
+        }
+      }
+    },
+    {
+      "spec": "Omni_DNA_116M",
+      "display": "Omni-DNA (116M)",
+      "family": "Omni-DNA",
+      "regime": "BPE",
+      "vocab_size": 4096,
+      "backend": "CUDA_BPE_v2(merges=4087)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 292079,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 248207,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 15954,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0283bec085ca4ee741d6192c5a1054a33ee507643a8827c8ed619d067c8c5877"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "c2072c3e535fe5bd4248230e8f7628d1f059847ad7a5f142d35972f7c5d4a5ae"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "dd0516adcc3b70c63e730fff278f65551abd8a2ee696d4a48ddd13ce1084fcb4"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 3239,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7f574e789c2335c47f3b02d63ba7dcbb726782527584130e45db0994d4501945"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 7941,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "009520c947ef702af30ef6c094d28cc4a43b15773837dbedbd991d7ba1f8b1b3"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2402,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "30a246fb7c9b38cba58475e4c44d1be6948c33575204f12a973c9e9e5eabb712"
+        }
+      }
+    },
+    {
+      "spec": "METAGENE_1",
+      "display": "METAGENE-1 (7B)",
+      "family": "METAGENE-1",
+      "regime": "BPE",
+      "vocab_size": 1024,
+      "backend": "CUDA_BPE_v2(merges=1012)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 362575,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 311069,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 20038,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "813080ff5b413ea12fc788b552b417061d383d1d89ba0343ff0a4dc7d59ccff2"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0ceec321c852a6efe0101928841058cb1dd80bf2e410c55cdb9b55773e60d654"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7f36e42935e44b36f3d2fc9b33bdb0460221f5f15cfdeca23e19347b8729328d"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 4060,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "83aadc3e735c4b82f924f229ce058e2a7fcbc4a6406f0409d281cfc6651477a8"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 10001,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0e1f6d6b0bb404bc3d4b9e495449ed1db12576df0e9da869db2ade4f436c5008"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 3071,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0b491f412e33122ba84a92d20f176cb4170f370b866405d53b8cbab205b74766"
+        }
+      }
+    },
+    {
+      "spec": "NTv2_50M",
+      "display": "NTv2 (50M)",
+      "family": "NTv2",
+      "regime": "k-mer",
+      "vocab_size": 4107,
+      "backend": "KMER_LUT(k=6,affix=0+0)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 258173,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 218670,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 13564,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "cc19a9ce654db8b810fdee7ebe7332dede991915fb459fa7a8054c843a4558be"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e4700ace0494b651e80548e49161e628baecadd31fd51f2eaf408d52d9c396f5"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "b9938224d1ad069160b9c92384fe97263b3fb46dc788da01debd482e09961a9d"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 2722,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "49966e30a037ac99ec5430918887d1436912c2fa33dc9212bac8e4ee56586688"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 6764,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "a8fe0adc923ce6f24d66d09746b20292b75d808c773639ecb95991fda5fe2480"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2117,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "bbbad5458414ff236caefc872b0295e1085b904fbff76ada950c3e73482e4685"
+        }
+      }
+    },
+    {
+      "spec": "NTv2_500M",
+      "display": "NTv2 (500M)",
+      "family": "NTv2",
+      "regime": "k-mer",
+      "vocab_size": 4107,
+      "backend": "KMER_LUT(k=6,affix=0+0)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 258173,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 218670,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 13564,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "cc19a9ce654db8b810fdee7ebe7332dede991915fb459fa7a8054c843a4558be"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e4700ace0494b651e80548e49161e628baecadd31fd51f2eaf408d52d9c396f5"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "b9938224d1ad069160b9c92384fe97263b3fb46dc788da01debd482e09961a9d"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 2722,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "49966e30a037ac99ec5430918887d1436912c2fa33dc9212bac8e4ee56586688"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 6764,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "a8fe0adc923ce6f24d66d09746b20292b75d808c773639ecb95991fda5fe2480"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2117,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "bbbad5458414ff236caefc872b0295e1085b904fbff76ada950c3e73482e4685"
+        }
+      }
+    },
+    {
+      "spec": "SegmentNT",
+      "display": "SegmentNT (559M)",
+      "family": "SegmentNT",
+      "regime": "k-mer",
+      "vocab_size": 4107,
+      "backend": "KMER_LUT(k=6,affix=0+0)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 258173,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 218670,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 13564,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "cc19a9ce654db8b810fdee7ebe7332dede991915fb459fa7a8054c843a4558be"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e4700ace0494b651e80548e49161e628baecadd31fd51f2eaf408d52d9c396f5"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "b9938224d1ad069160b9c92384fe97263b3fb46dc788da01debd482e09961a9d"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 2722,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "49966e30a037ac99ec5430918887d1436912c2fa33dc9212bac8e4ee56586688"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 6764,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "a8fe0adc923ce6f24d66d09746b20292b75d808c773639ecb95991fda5fe2480"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2117,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "bbbad5458414ff236caefc872b0295e1085b904fbff76ada950c3e73482e4685"
+        }
+      }
+    },
+    {
+      "spec": "GENERator_v2_1p2B",
+      "display": "GENERator-v2 (1.2B)",
+      "family": "GENERator-v2",
+      "regime": "k-mer",
+      "vocab_size": 4128,
+      "backend": "KMER_LUT(k=6,affix=0+0)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 245458,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 205754,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 13682,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "a6ebff1d3d7323000b568eaa63936c16d665da15a1638361df2396403ebef8df"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "1723e08b17aad2dae5ac3223ba250af4000e7cae48aae6debeb5a35e14b36188"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "9cab16b5f064d01ba885c0b16745b96c557882b94ce82ebddc477f88a9ba93ca"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 2765,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "df9dba2f7a955bf0b16541ec8a26b5aa4b68737c074cee6aa3a73c447fdade35"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 6823,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "7cb237c53d77103a77f330f179aa225015634273009b3284704b0b1aa1be93e0"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2098,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0cb3a5bd4f9a58bce1a2060b3d87a16e2c40a7bb55e98f73313bffa86453c479"
+        }
+      }
+    },
+    {
+      "spec": "Carbon_500M",
+      "display": "Carbon (500M)",
+      "family": "Carbon",
+      "regime": "k-mer",
+      "vocab_size": 155776,
+      "backend": "KMER_LUT(k=6,affix=1+1)",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 238426,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 207904,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 13500,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e9e662d6e16623edf1155d6d16ddfcf7484b3426479403edfc17bf126f60b46e"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 1344,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "3ab763a9947bc079faa2c2c892475ee7b959cca535156706b365b7161576fdae"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "44d193a608396dbf7d8e8fdc941feda28cc391cd30dff6a0f71e1ba8f544c497"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 2702,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "4e6557447297ab22ac75e6ad5bc473fe8b91fc7156979a479182ff6f79f6d3f0"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 6750,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "366a6a184691785300294e61ad2685723df72d0abc1e5f5c9c23f07e7a0aad37"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 2130,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "3450a751600df1f0f9fd160fd784b5a1932bd5de4dc7970d9026d1609ab97ef8"
+        }
+      }
+    },
+    {
+      "spec": "NTv3_650M_post_131kb",
+      "display": "NTv3 (650M, 131k)",
+      "family": "NTv3",
+      "regime": "1-nt",
+      "vocab_size": 11,
+      "backend": "ASCII_LUT_GPU",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 1609970,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 1232216,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 294912,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "3ac8f7f3a61b47be878ab3f914f09c3f54ea4d8b8473008eea046520f78ab5aa"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "b4ff5dd0f5ecc1f63667d68c6c0708639fa6370bf9120716df76893e04457613"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "d401f986ac53e47246a39fa66244bdacfc6dbe1916ab8e3c40e540b38c75c3db"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 15944,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e1bf427bb7755b0c1623186e80f6582a39292ba912d69822efa01ea7456ff121"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 40020,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "2a295fc7b8e0210fd79aea68e2d8eacdc26454504b8c7d8fd845933d940bba27"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 12542,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "1d4ba8c17b5bf197242486445716a107b2cbb665a790a974f47aa8fb8bb15cee"
+        }
+      }
+    },
+    {
+      "spec": "HyenaDNA_large_1m",
+      "display": "HyenaDNA (1M ctx)",
+      "family": "HyenaDNA",
+      "regime": "1-nt",
+      "vocab_size": 12,
+      "backend": "ASCII_LUT_GPU",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 1610026,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 1232216,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 294948,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "fd806e83bba7984e2fb5258f4033356a29d714044e7663866c40de33d85e4693"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "2b70cb1a00b31836b54da5c9cdf91a0633a6ce29b80405bc00b94d6da5788437"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "433c5770e0cbbf0e917f5c2eb637cc8a2899dc7f7d21b2ff04369c3de09ea2cd"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 15964,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "95d917fbdedd54ae939782ba3783705cf0a5ef42eb09287816487fcbf8440c8c"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 40020,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "82a37b6169808d1447dca690fea20992ca03566db076f09ac94a6940b34cf8b9"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 12542,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "90556c8878d6bdce0fdac36e480180a078976240e0a058a05f213922429c8b8e"
+        }
+      }
+    },
+    {
+      "spec": "Caduceus_ps_131k_16L",
+      "display": "Caduceus-PS (131k)",
+      "family": "Caduceus",
+      "regime": "1-nt",
+      "vocab_size": 12,
+      "backend": "ASCII_LUT_GPU",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 1610026,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 1232216,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 294948,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "8e3be929563fa89ae365d4963567b5381cb2c23b3dd10d63075f6fb836203241"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "930215767ddaf30af716811aed5c50f184245d07209cbe52daa6170567e74f6f"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "df5427c67654bdc562fb918de63cca3f6488fbb8821bcd5794a43108edda48e7"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 15964,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "d70fa0edca126e92953f95cac04c7dee3528e8a6b8aa89e4604f5cb1fe16c2e6"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 40020,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "6ed6a7272d70bce1ba37daf17ccbf14918514e47121b48ac14ede092f5cdc3c2"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 12542,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "90556c8878d6bdce0fdac36e480180a078976240e0a058a05f213922429c8b8e"
+        }
+      }
+    },
+    {
+      "spec": "PlantCaduceus_l20",
+      "display": "PlantCaduceus (L20)",
+      "family": "PlantCaduceus",
+      "regime": "1-nt",
+      "vocab_size": 7,
+      "backend": "ASCII_LUT_GPU",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 1395093,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 1232211,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 80040,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "72acd1f5d732e4a275270070ee5effc376b066a30a95fe90f4162d0486b53cea"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "0b45c9ae39ee45890d17e884140cce5652edbde6cd49e770b6d5354eb1a6d0b2"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "d10e2f56ff9c5fa869f7417c3a2e9aba6eb36927875e5b96c5e761077ab04d5c"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 15944,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "9ff754289bb29f8990e8ed0e4190b5d4d232a891158535221891734c9726fb2c"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 40020,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e1ecf74b6867447b64083a1a673d49b94d6a55e3a0a30df5c61ba3f9b79989b6"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 12542,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "114d103b666336fd4fe9c0e10beb5f1a78fec4c8a5c77e4853cb077dea5e74fa"
+        }
+      }
+    },
+    {
+      "spec": "gLM2_650M",
+      "display": "gLM2 (650M)",
+      "family": "gLM2",
+      "regime": "1-nt",
+      "vocab_size": 37,
+      "backend": "ASCII_LUT_GPU",
+      "total_sequences_across_7_settings": 1214,
+      "total_tokens_across_7_settings": 1191750,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1006,
+          "n_tokens": 1028868,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 80040,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "07cc64875201287c6b0adf76e295891455b6d652c412d88334520b9c978a4837"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "a443f7c5c717d423d0af38888d127092b93a7fa5db0b14fa473a8458f564f835"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "884fa9da2ac3d2af7130eb05fc5b76c7f38bf12df8199238e6a087ecff62dc3d"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 15944,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "395878bfd7a4a5c31b72ec7e35a67205b9c1b244fc21344ca5269193dbfec725"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 40020,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "11b0049bf674f0b926ade2bbbc56a74e4d9e05051106d700ef9775c01367615e"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 12542,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "15f1e76c1fdf987dece9345018e904c38066efbcb711b98afa5ce088e42ed080"
+        }
+      }
+    },
+    {
+      "spec": "Evo2_1b_base",
+      "display": "Evo 2 (1B/7B)",
+      "family": "Evo 2",
+      "regime": "1-nt",
+      "vocab_size": 512,
+      "backend": "ASCII_LUT_GPU",
+      "total_sequences_across_7_settings": 1290,
+      "total_tokens_across_7_settings": 1395098,
+      "total_mismatches": 0,
+      "settings": {
+        "setting1_forced_gpu_tensor_api": {
+          "n_sequences": 1082,
+          "n_tokens": 1232216,
+          "mismatches": 0,
+          "exact": true
+        },
+        "setting2_dropin_batchencoding_pt": {
+          "n_sequences": 72,
+          "n_tokens": 80040,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "65b7f735557e8ef6240bf7ab41205e6a6a657eeb2ccb74e8b3c61d9ec2ca3eda"
+        },
+        "setting3_padding_side_and_max_length": {
+          "n_sequences": 32,
+          "n_tokens": 10240,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "b12d32ceab704521578def84583f915fba2279d1a0d939eeb71ee44a08591ae9"
+        },
+        "setting4_truncation_left_and_right": {
+          "n_sequences": 32,
+          "n_tokens": 4096,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "835bcf41b4033e6d7512dcaf3c3e64771235e5db3677d09fcd78493827398d8f"
+        },
+        "setting5_python_lists_and_single_str": {
+          "n_sequences": 20,
+          "n_tokens": 15944,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "5bdaf6794da1244cff9060825a0c29ef51aa5b02073dd5ae77c399085b77467e"
+        },
+        "setting6_dual_stream_prefetch_batches": {
+          "n_sequences": 36,
+          "n_tokens": 40020,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "e7e293ccddfdc48218415e145a1f254abf1cc17cbbe6a77587d919729c16769c"
+        },
+        "setting7_mmap_fasta_and_vcf_streams": {
+          "n_sequences": 16,
+          "n_tokens": 12542,
+          "mismatches": 0,
+          "exact": true,
+          "sha256": "b4757eaf4c72a2484846e05e569e9090538217441262b07193057c406dceb635"
+        }
+      }
+    }
+  ]
+}

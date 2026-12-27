@@ -1,0 +1,485 @@
+{
+  "meta": {
+    "hostname": "gadi-dgx-a100-0002.gadi.nci.org.au",
+    "cpu_arch": "x86_64",
+    "allocated_cpus": 16,
+    "pinned_8t_cpus": 8,
+    "gigatoken_available": true,
+    "fastokens_available": true,
+    "tiktoken_version": "0.11.0"
+  },
+  "native_tokenizer_json_compatibility": [
+    {
+      "spec": "DNABERT2_117M",
+      "repo": "zhihan1996/DNABERT-2-117M",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "pre-tokenizer error: unsupported pre-tokenizer type: Whitespace"
+      }
+    },
+    {
+      "spec": "DNABERT_S",
+      "repo": "zhihan1996/DNABERT-S",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "pre-tokenizer error: unsupported pre-tokenizer type: Whitespace"
+      }
+    },
+    {
+      "spec": "GROVER",
+      "repo": "PoetschLab/GROVER",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "pre-tokenizer error: unsupported pre-tokenizer type: Whitespace"
+      }
+    },
+    {
+      "spec": "GENA_LM_BERT_t2t",
+      "repo": "AIRI-Institute/gena-lm-bert-base-t2t",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "normalizer error: unsupported normalizer type: Strip"
+      }
+    },
+    {
+      "spec": "GenomeOcean_100M",
+      "repo": "DOEJGI/GenomeOcean-100M",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "pre-tokenizer error: unsupported pre-tokenizer type: Whitespace"
+      }
+    },
+    {
+      "spec": "Mistral_DNA_138M",
+      "repo": "RaphaelMourad/Mistral-DNA-v1-138M-hg38",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "pre-tokenizer error: unsupported pre-tokenizer type: Whitespace"
+      }
+    },
+    {
+      "spec": "Omni_DNA_116M",
+      "repo": "zehui127/Omni-DNA-116M",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "pre-tokenizer error: unsupported pre-tokenizer type: Whitespace"
+      }
+    },
+    {
+      "spec": "METAGENE_1",
+      "repo": "metagene-ai/METAGENE-1",
+      "gigatoken_native": {
+        "supported": false,
+        "error": "Byte remapping failed: no single-byte vocab entry for byte 0x00"
+      },
+      "fastokens_native": {
+        "supported": false,
+        "error": "pre-tokenizer error: unsupported pre-tokenizer type: Whitespace"
+      }
+    }
+  ],
+  "adapted_dnabert2_grid_8c": [
+    {
+      "B": 512,
+      "L": 150,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 7.08,
+        "sd": 0.08,
+        "median": 7.06
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 7.41,
+        "sd": 0.13,
+        "median": 7.38
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 66.23,
+        "sd": 1.34,
+        "median": 66.07
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 27.52,
+        "sd": 0.68,
+        "median": 27.51
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 4.65,
+        "sd": 0.83,
+        "median": 4.17
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 3.95,
+        "sd": 0.17,
+        "median": 4.02
+      }
+    },
+    {
+      "B": 64,
+      "L": 150,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 2.75,
+        "sd": 0.21,
+        "median": 2.8
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 2.89,
+        "sd": 0.1,
+        "median": 2.88
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 49.3,
+        "sd": 1.61,
+        "median": 49.6
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 23.92,
+        "sd": 0.8,
+        "median": 23.9
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 3.04,
+        "sd": 0.37,
+        "median": 3.1
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 3.04,
+        "sd": 0.1,
+        "median": 3.08
+      }
+    },
+    {
+      "B": 16,
+      "L": 1024,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 3.63,
+        "sd": 0.29,
+        "median": 3.73
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 3.89,
+        "sd": 0.08,
+        "median": 3.91
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 64.51,
+        "sd": 7.54,
+        "median": 67.26
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 35.82,
+        "sd": 1.27,
+        "median": 36.58
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 6.51,
+        "sd": 0.25,
+        "median": 6.63
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 6.55,
+        "sd": 0.26,
+        "median": 6.65
+      }
+    },
+    {
+      "B": 32,
+      "L": 1024,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 5.03,
+        "sd": 0.32,
+        "median": 5.22
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 5.3,
+        "sd": 0.14,
+        "median": 5.37
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 72.45,
+        "sd": 1.95,
+        "median": 72.65
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 38.25,
+        "sd": 0.89,
+        "median": 37.97
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 8.84,
+        "sd": 0.31,
+        "median": 8.93
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 8.44,
+        "sd": 0.38,
+        "median": 8.66
+      }
+    },
+    {
+      "B": 64,
+      "L": 1024,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 6.54,
+        "sd": 0.08,
+        "median": 6.57
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 6.22,
+        "sd": 0.28,
+        "median": 6.27
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 75.64,
+        "sd": 1.84,
+        "median": 76.86
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 38.61,
+        "sd": 1.34,
+        "median": 38.61
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 10.64,
+        "sd": 0.29,
+        "median": 10.46
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 10.04,
+        "sd": 0.18,
+        "median": 10.01
+      }
+    },
+    {
+      "B": 256,
+      "L": 1024,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 7.9,
+        "sd": 0.31,
+        "median": 8.03
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 7.81,
+        "sd": 0.31,
+        "median": 7.94
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 80.89,
+        "sd": 1.37,
+        "median": 81.14
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 38.5,
+        "sd": 0.5,
+        "median": 38.37
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 13.23,
+        "sd": 0.54,
+        "median": 13.19
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 11.15,
+        "sd": 2.54,
+        "median": 12.07
+      }
+    },
+    {
+      "B": 512,
+      "L": 512,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 8.07,
+        "sd": 0.35,
+        "median": 8.24
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 8.25,
+        "sd": 0.4,
+        "median": 8.39
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 79.08,
+        "sd": 1.29,
+        "median": 78.87
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 34.71,
+        "sd": 0.49,
+        "median": 34.67
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 12.93,
+        "sd": 3.61,
+        "median": 15.33
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 12.22,
+        "sd": 2.06,
+        "median": 13.11
+      }
+    },
+    {
+      "B": 8,
+      "L": 4096,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 4.73,
+        "sd": 0.35,
+        "median": 4.88
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 4.74,
+        "sd": 0.33,
+        "median": 4.87
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 68.12,
+        "sd": 2.49,
+        "median": 69.21
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 40.0,
+        "sd": 0.2,
+        "median": 39.91
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 4.07,
+        "sd": 0.32,
+        "median": 4.2
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 4.21,
+        "sd": 0.07,
+        "median": 4.23
+      }
+    },
+    {
+      "B": 4,
+      "L": 8192,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 4.52,
+        "sd": 0.2,
+        "median": 4.63
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 4.58,
+        "sd": 0.29,
+        "median": 4.69
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 35.94,
+        "sd": 0.41,
+        "median": 35.77
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 26.37,
+        "sd": 0.24,
+        "median": 26.32
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 1.31,
+        "sd": 0.02,
+        "median": 1.31
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 1.27,
+        "sd": 0.07,
+        "median": 1.31
+      }
+    },
+    {
+      "B": 1,
+      "L": 16384,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 3.34,
+        "sd": 0.05,
+        "median": 3.35
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 3.49,
+        "sd": 0.08,
+        "median": 3.49
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 8.76,
+        "sd": 0.1,
+        "median": 8.75
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 8.06,
+        "sd": 0.07,
+        "median": 8.08
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 0.17,
+        "sd": 0.0,
+        "median": 0.17
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 0.17,
+        "sd": 0.0,
+        "median": 0.17
+      }
+    },
+    {
+      "B": 1,
+      "L": 32768,
+      "gigatoken_8t_raw_mbps": {
+        "mean": 4.15,
+        "sd": 0.06,
+        "median": 4.12
+      },
+      "gigatoken_8t_rust_padded_mbps": {
+        "mean": 4.16,
+        "sd": 0.13,
+        "median": 4.22
+      },
+      "fastokens_8t_raw_mbps": {
+        "mean": 8.16,
+        "sd": 0.08,
+        "median": 8.13
+      },
+      "fastokens_8t_padded_mbps": {
+        "mean": 7.51,
+        "sd": 0.2,
+        "median": 7.59
+      },
+      "tiktoken_8t_raw_mbps": {
+        "mean": 0.09,
+        "sd": 0.0,
+        "median": 0.09
+      },
+      "tiktoken_8t_padded_mbps": {
+        "mean": 0.09,
+        "sd": 0.0,
+        "median": 0.09
+      }
+    }
+  ]
+}

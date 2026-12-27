@@ -24,9 +24,10 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import sys
-import tempfile
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -206,9 +207,12 @@ def test_mmap_fasta_and_vcf_ref_alt_splicer():
     fa_bytes = (">chrTest\n" + "\n".join(lines) + "\n").encode("ascii")
     offset = len(b">chrTest\n")
 
-    with tempfile.TemporaryDirectory() as td:
-        fa_path = Path(td) / "ref.fa"
-        fai_path = Path(td) / "ref.fa.fai"
+    scratch_base = Path(os.environ.get("DNATOK_TEST_SCRATCH") or os.environ.get("TMPDIR") or "/tmp")
+    td = scratch_base / f"dnatok_mmap_test_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    td.mkdir(parents=True, exist_ok=False)
+    if True:
+        fa_path = td / "ref.fa"
+        fai_path = td / "ref.fa.fai"
         fa_path.write_bytes(fa_bytes)
         fai_path.write_text(f"chrTest\t{len(chrom_seq)}\t{offset}\t10\t11\n", encoding="utf-8")
 
@@ -357,6 +361,23 @@ def test_cosci_duplicate_output_wavefront_acgtt():
         ref_enc = hf(batch, add_special_tokens=False, padding=True, return_tensors="pt")
         assert torch.equal(ids_g.cpu(), ref_enc["input_ids"].cpu())
         assert torch.equal(msk_g.cpu().long(), ref_enc["attention_mask"].cpu().long())
+
+
+def test_left_padding_side_unpadded_list_return():
+    """Verify that when `padding_side == 'left'` (as in HyenaDNA / Caduceus) and
+    caller requests `return_tensors=None, padding=False` on unequal-length strings
+    exceeding the list crossover threshold, `dnatok.accelerate` emits exact
+    unpadded token lists with zero leading pad tokens."""
+    tok_ref = _build_synthetic_hf_bpe_tokenizer()
+    tok_ref.padding_side = "left"
+    tok_acc = dnatok.accelerate(_build_synthetic_hf_bpe_tokenizer(), device="cuda" if torch.cuda.is_available() else "cpu")
+    tok_acc.padding_side = "left"
+
+    seqs = ["ACGT" * 60, "TGCA" * 180, "AACCGGTT" * 45] * 8  # >32 kbp, 24 unequal-length sequences
+    ref_ids = tok_ref(seqs, return_tensors=None, padding=False)["input_ids"]
+    got_ids = tok_acc(seqs, return_tensors=None, padding=False)["input_ids"]
+    assert got_ids == ref_ids
+
 
 
 

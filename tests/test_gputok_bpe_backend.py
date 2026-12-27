@@ -71,7 +71,7 @@ def _build_backend(model_name: str, engine: str = "gputok"):
     try:
         backend = GPUTokBPEBackend(tok, engine=engine)
     except Exception as e:
-        if engine == "dnatok":
+        if engine == "dnatok" and os.environ.get("DNATOK_FORCE_GPU_BPE", "0") not in ("1", "true"):
             pytest.skip(f"{engine} kernel not buildable here: {e}")
         raise
     return backend, tok

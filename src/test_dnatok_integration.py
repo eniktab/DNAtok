@@ -115,7 +115,10 @@ def test_cache_path_env():
     enc = CachedLMMBPE(tok)
     enc.warm_up(["ACGTACGTACGT" * 50])
     print(f"  pre-warm cache size: {len(enc.cache)}")
-    cache_path = "/tmp/test_dnatok_lmm_cache.bin"
+    import uuid
+    scratch_base = Path(os.environ.get("DNATOK_TEST_SCRATCH") or os.environ.get("TMPDIR") or "/tmp")
+    scratch_base.mkdir(parents=True, exist_ok=True)
+    cache_path = str(scratch_base / f"test_dnatok_lmm_cache_{os.getpid()}_{uuid.uuid4().hex[:8]}.bin")
     enc.save(cache_path)
 
     # Now load via DNATok env var
@@ -128,8 +131,6 @@ def test_cache_path_env():
         f"cache wasn't loaded: {len(dnatok.lmm_bpe.cache)} vs {len(enc.cache)}"
     print(f"  [OK] cache loaded via env var: {len(dnatok.lmm_bpe.cache):,} entries")
 
-    # Clean up
-    Path(cache_path).unlink()
     del os.environ["DNATOK_LMM_CACHE_PATH"]
 
 

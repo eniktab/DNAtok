@@ -147,6 +147,93 @@ def _probe_return_length_is_padded(base_call: Any, pad_ready: bool) -> bool:
     return False
 
 
+def _probe_padding_and_truncation_semantics(
+    tok: Any,
+    sp_ok: bool,
+    sp_pre: List[int],
+    sp_suf: List[int],
+    pad_ready: bool,
+) -> Tuple[bool, bool, bool, bool]:
+    """Black-box probe whether a custom Python `trust_remote_code` tokenizer honors
+    standard Hugging Face `padding='max_length'`, `padding_side='left'`, and
+    post-tokenization `truncation_side` ('right' and 'left') with special affixes."""
+    honors_pad_max = False
+    honors_left_pad = False
+    std_trunc_right = False
+    std_trunc_left = False
+
+    def _as_int_list(x: Any) -> List[int]:
+        if hasattr(x, "tolist"):
+            x = x.tolist()
+        return [int(v) for v in x]
+
+    p_short = "ACGTAC"
+    p_long = "ACGTAC" + ("TGCAAC" * 3) + "GGGGCC"  # 30 bp (5 distinct 6-mers)
+    try:
+        u_ids = _as_int_list(tok("ACGT", add_special_tokens=False)["input_ids"])
+        l_ids = _as_int_list(tok("acgt", add_special_tokens=False)["input_ids"])
+        unk = getattr(tok, "unk_token_id", None)
+        if unk is not None and all(x == int(unk) for x in u_ids) and not all(x == int(unk) for x in l_ids):
+            p_short = p_short.lower()
+            p_long = p_long.lower()
+    except Exception:
+        pass
+
+    if pad_ready:
+        try:
+            out_pm = tok([p_short, p_long], padding="max_length", max_length=64)
+            r0_pm = _as_int_list(out_pm["input_ids"][0])
+            honors_pad_max = len(r0_pm) == 64
+        except Exception:
+            honors_pad_max = False
+
+        orig_ps = getattr(tok, "padding_side", "right")
+        try:
+            tok.padding_side = "left"
+            out_lp = tok([p_short, p_long], padding=True)
+            r0_lp = _as_int_list(out_lp["input_ids"][0])
+            r1_lp = _as_int_list(out_lp["input_ids"][1])
+            pad_id = int(getattr(tok, "pad_token_id"))
+            honors_left_pad = len(r0_lp) == len(r1_lp) and len(r0_lp) > 0 and r0_lp[0] == pad_id
+        except Exception:
+            honors_left_pad = False
+        finally:
+            try:
+                tok.padding_side = orig_ps
+            except Exception:
+                pass
+
+    orig_ts = getattr(tok, "truncation_side", "right")
+    try:
+        body_full = _as_int_list(tok(p_long, add_special_tokens=False, padding=False, truncation=False)["input_ids"])
+        if len(body_full) >= 3:
+            pre = sp_pre if sp_ok else []
+            suf = sp_suf if sp_ok else []
+            keep_n = max(1, len(body_full) // 2)
+            t_max = len(pre) + keep_n + len(suf)
+
+            tok.truncation_side = "right"
+            got_tr = _as_int_list(
+                tok(p_long, add_special_tokens=sp_ok, padding=False, truncation=True, max_length=t_max)["input_ids"]
+            )
+            std_trunc_right = got_tr == (pre + body_full[:keep_n] + suf)
+
+            tok.truncation_side = "left"
+            got_tl = _as_int_list(
+                tok(p_long, add_special_tokens=sp_ok, padding=False, truncation=True, max_length=t_max)["input_ids"]
+            )
+            std_trunc_left = got_tl == (pre + body_full[-keep_n:] + suf)
+    except Exception:
+        pass
+    finally:
+        try:
+            tok.truncation_side = orig_ts
+        except Exception:
+            pass
+
+    return honors_pad_max, honors_left_pad, std_trunc_right, std_trunc_left
+
+
 def _reconstruct_accelerated_tokenizer(clean_base_tok: Any, cfg: Dict[str, Any]) -> Any:
     return accelerate(clean_base_tok, **cfg)
 
@@ -425,6 +512,16 @@ class _DNAtokHFDropInMixin:
             # Let upstream raise its exact ValueError message
             return _fallback()
 
+        if pad_to_max and not getattr(self, "_dnatok_honors_pad_max", True):
+            return _fallback()
+        if do_pad and eff_pad_side == "left" and not getattr(self, "_dnatok_honors_left_pad", True):
+            return _fallback()
+        if do_truncate:
+            if eff_trunc_side == "left" and not getattr(self, "_dnatok_std_trunc_left", True):
+                return _fallback()
+            if eff_trunc_side != "left" and not getattr(self, "_dnatok_std_trunc_right", True):
+                return _fallback()
+
         pre_ids = self._dnatok_sp_pre if add_special_tokens else []
         suf_ids = self._dnatok_sp_suf if add_special_tokens else []
         n_affix = len(pre_ids) + len(suf_ids)
@@ -581,7 +678,7 @@ class _DNAtokHFDropInMixin:
 
         if W_out > 0:
             cols = torch.arange(W_out, dtype=torch.long, device=dev).unsqueeze(0)  # [1, W_out]
-            if eff_pad_side == "left":
+            if do_pad and eff_pad_side == "left":
                 row_pad = (W_out - tot_lens).unsqueeze(1)  # [B, 1]
             else:
                 row_pad = torch.zeros((B, 1), dtype=torch.long, device=dev)
@@ -819,6 +916,9 @@ def accelerate(
     added_subs = _collect_added_token_substrings(tokenizer)
     pad_ready = getattr(tokenizer, "pad_token_id", None) is not None
     len_is_padded = _probe_return_length_is_padded(tokenizer.__call__, pad_ready)
+    honors_pad_max, honors_left_pad, std_trunc_right, std_trunc_left = _probe_padding_and_truncation_semantics(
+        tokenizer, sp_ok, sp_pre, sp_suf, pad_ready
+    )
 
     single_len_is_list = False
     try:
@@ -836,6 +936,10 @@ def accelerate(
     wrapped._dnatok_sp_empty = sp_empty
     wrapped._dnatok_added_substrings = added_subs
     wrapped._dnatok_len_is_padded = len_is_padded
+    wrapped._dnatok_honors_pad_max = honors_pad_max
+    wrapped._dnatok_honors_left_pad = honors_left_pad
+    wrapped._dnatok_std_trunc_right = std_trunc_right
+    wrapped._dnatok_std_trunc_left = std_trunc_left
     wrapped._dnatok_single_len_is_list = single_len_is_list
     wrapped._dnatok_audit_rate = float(audit_rate)
     wrapped._dnatok_audit_policy = str(audit_on_mismatch)

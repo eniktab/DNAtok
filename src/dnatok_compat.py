@@ -413,21 +413,75 @@ def register_transformers_classes() -> None:
 
     try:
         from transformers import AutoConfig, AutoTokenizer
-        _orig_from_dict = AutoConfig.from_dict
         _NTV3_PRE_TYPES = {"ntv3", "ntv3_base_model"}
 
-        def _from_dict_patched(dict_obj, **kwargs):
-            if dict_obj:
-                mt = dict_obj.get("model_type", "")
-                if mt in _NTV3_PRE_TYPES:
-                    am = dict_obj.get("auto_map")
-                    if isinstance(am, dict):
-                        am.pop("AutoConfig", None)
-                        if not am:
-                            dict_obj.pop("auto_map", None)
-            return _orig_from_dict(dict_obj, **kwargs)
+        def _resolve_offline_hf_repo_id(pretrained_model_name_or_path):
+            if (
+                not isinstance(pretrained_model_name_or_path, str)
+                or "/" not in pretrained_model_name_or_path
+                or os.path.exists(pretrained_model_name_or_path)
+            ):
+                return pretrained_model_name_or_path
+            cache_dir_key = "models--" + pretrained_model_name_or_path.replace("/", "--")
+            roots = []
+            for env_k in ("DNATOK_EXTRA_HF_CACHE", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"):
+                raw = os.environ.get(env_k, "")
+                for part in raw.split(":"):
+                    if part.strip():
+                        roots.append(part.strip())
+            if os.path.isdir("/g/data/te53/en9803/data/scratch/hf-cache"):
+                roots.append("/g/data/te53/en9803/data/scratch/hf-cache")
+            for root in roots:
+                for snaps in (
+                    os.path.join(root, "hub", cache_dir_key, "snapshots"),
+                    os.path.join(root, cache_dir_key, "snapshots"),
+                ):
+                    if not os.path.isdir(snaps):
+                        continue
+                    for cand_name in sorted(os.listdir(snaps), reverse=True):
+                        cand_dir = os.path.join(snaps, cand_name)
+                        if os.path.isdir(cand_dir) and (
+                            os.path.isfile(os.path.join(cand_dir, "tokenizer_config.json"))
+                            or os.path.isfile(os.path.join(cand_dir, "tokenizer.json"))
+                            or os.path.isfile(os.path.join(cand_dir, "config.json"))
+                        ):
+                            return cand_dir
+            return pretrained_model_name_or_path
 
-        AutoConfig.from_dict = _from_dict_patched
+        _orig_tok_from_pretrained = AutoTokenizer.from_pretrained
+        _orig_cfg_from_pretrained = AutoConfig.from_pretrained
+
+        def _tok_from_pretrained_patched(pretrained_model_name_or_path, *inputs, **kwargs):
+            resolved = _resolve_offline_hf_repo_id(pretrained_model_name_or_path)
+            if resolved != pretrained_model_name_or_path and os.environ.get("HF_HUB_OFFLINE", "0") in ("1", "true"):
+                kwargs.setdefault("local_files_only", True)
+            return _orig_tok_from_pretrained(resolved, *inputs, **kwargs)
+
+        def _cfg_from_pretrained_patched(pretrained_model_name_or_path, *inputs, **kwargs):
+            resolved = _resolve_offline_hf_repo_id(pretrained_model_name_or_path)
+            if resolved != pretrained_model_name_or_path and os.environ.get("HF_HUB_OFFLINE", "0") in ("1", "true"):
+                kwargs.setdefault("local_files_only", True)
+            return _orig_cfg_from_pretrained(resolved, *inputs, **kwargs)
+
+        AutoTokenizer.from_pretrained = _tok_from_pretrained_patched
+        AutoConfig.from_pretrained = _cfg_from_pretrained_patched
+
+        if hasattr(AutoConfig, "from_dict"):
+            _orig_from_dict = AutoConfig.from_dict
+
+            def _from_dict_patched(dict_obj, **kwargs):
+                if dict_obj:
+                    mt = dict_obj.get("model_type", "")
+                    if mt in _NTV3_PRE_TYPES:
+                        am = dict_obj.get("auto_map")
+                        if isinstance(am, dict):
+                            am.pop("AutoConfig", None)
+                            if not am:
+                                dict_obj.pop("auto_map", None)
+                return _orig_from_dict(dict_obj, **kwargs)
+
+            AutoConfig.from_dict = _from_dict_patched
+
         AutoConfig.register("ntv3", Ntv3PreTrainedConfig)
         AutoConfig.register("ntv3_base_model", Ntv3PreTrainedConfig)
         AutoTokenizer.register(

@@ -59,42 +59,24 @@ def test_speculative_counterexample_aacgttag_exact():
     On 'AACGTTAG', HF Algorithm-1 yields ['AACG', 'TT', 'A', 'G'], NOT ['AA', 'CGTT', 'A', 'G'].
     """
     from dnatok_bpe_kernel import DnatokBpeKernel
+    import uuid
 
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-        f.write("#version: 0.2\n")
-        for m in ["C G", "A A", "T T", "AA CG", "CG TT", "G T"]:
-            # Order ranks so AA and TT form first, then (AA,CG) outranks (CG,TT) only after AA exists:
-            pass
-        mpath = f.name
-
-    # Exact minimal rank table where rank 0:(C,G)->CG, rank 1:(A,A)->AA, rank 2:(T,T)->TT,
-    # Wait: for 1-hop speculation failure:
-    # Initial string tokens: AA, CG, T, T, A, G  -> generated from bytes by:
-    # 0: C G -> CG
-    # 1: A A -> AA
-    # 2: AA CG -> AACG   (rank 2!)
-    # 3: T T -> TT       (rank 3!)
-    # 4: CG TT -> CGTT
-    # Actually the classic 1-hop witness from Proposition 1:
-    # 0: A A -> AA
-    # 1: C G -> CG
-    # 2: AA CG -> AACG  -- wait: if 0: C G -> CG, 1: A A -> AA, after rank 0 on "AACGTT":
-    # tokens are A, A, CG, T, T. Rank 1 merges (A,A)->AA creating (AA,CG) at rank 2!
-    # If rank 1 and rank 3:(CG,T)->CGT speculated together before (AA,CG) existed, rank 3 would steal CG!
+    scratch_base = Path(os.environ.get("DNATOK_TEST_SCRATCH") or os.environ.get("TMPDIR") or "/tmp")
+    scratch_base.mkdir(parents=True, exist_ok=True)
+    mpath = str(scratch_base / f"dnatok_spec_witness_{os.getpid()}_{uuid.uuid4().hex[:8]}.txt")
+    if os.path.exists(mpath):
+        raise FileExistsError(f"Refusing to overwrite existing test file: {mpath}")
     with open(mpath, "w", encoding="utf-8") as f:
         f.write("#version: 0.2\n")
         f.write("C G\n")    # rank 0: C+G -> CG (creates A, A, CG, T)
         f.write("A A\n")    # rank 1: A+A -> AA (2-hop neighbor with CG -> creates AA+CG at rank 2!)
         f.write("AA CG\n")  # rank 2: AA+CG -> AACG
         f.write("CG T\n")   # rank 3: CG+T -> CGT (1-hop speculation at rank 1 sees no AA yet and fires rank 3!)
-    try:
-        kern = DnatokBpeKernel(mpath, version="v2")
-        ids_dev, lens_dev = kern.tokenize_batch(["AACGT"], clone=True)
-        L = int(lens_dev[0].item())
-        toks = [kern.id_to_token(int(ids_dev[0, j].item())) for j in range(L)]
-        assert toks == ["AACG", "T"], f"Expected exact HF ['AACG', 'T'], got {toks}"
-    finally:
-        os.unlink(mpath)
+    kern = DnatokBpeKernel(mpath, version="v2")
+    ids_dev, lens_dev = kern.tokenize_batch(["AACGT"], clone=True)
+    L = int(lens_dev[0].item())
+    toks = [kern.id_to_token(int(ids_dev[0, j].item())) for j in range(L)]
+    assert toks == ["AACG", "T"], f"Expected exact HF ['AACG', 'T'], got {toks}"
 
 
 @REQUIRES_CUDA

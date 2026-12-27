@@ -31,6 +31,14 @@ sys.path.insert(0, str(ROOT / "src"))
 _COMPILED_FLEX_ATTN: Optional[Callable] = None
 
 
+def _gpu_half_dtype():
+    """Return bfloat16 on Ampere/Hopper/Blackwell (sm_80+) and float16 on Volta (sm_70)."""
+    import torch
+    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
 def _get_compiled_flex_attention():
     global _COMPILED_FLEX_ATTN
     if _COMPILED_FLEX_ATTN is not None:
@@ -60,6 +68,8 @@ def _patch_mosaicbert_flex_alibi(model: Any, mod_bert_layers: Any, device: Any) 
     register-level ALiBi via PyTorch ``flex_attention`` without allocating any
     [B, H, S, S] float32 bias matrix."""
     import torch
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(device)[0] < 8:
+        return False
     from torch.nn.attention.flex_attention import create_block_mask
 
     try:
@@ -218,12 +228,13 @@ def load_ntv3(model_name: str = "InstaDeepAI/NTv3_8M_pre", *, optimize_model: bo
     sp_id = max(27, int(getattr(model.config, "num_species_special_tokens", 6)))
 
     use_bf16_opt = bool(optimize_model and device.type == "cuda")
+    ac_dtype = _gpu_half_dtype()
 
     def forward_fn(ids, attention_mask: Optional[Any] = None):
         if ids.device.type != device.type:
             ids = ids.to(device)
         with torch.inference_mode(), torch.autocast(
-            device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16_opt
+            device_type="cuda", dtype=ac_dtype, enabled=use_bf16_opt
         ):
             if is_post:
                 sp = torch.full((ids.shape[0],), sp_id, dtype=torch.long, device=device)
@@ -298,12 +309,14 @@ def load_dnabert2(
     flex_active = False
     if optimize_model and device.type == "cuda":
         flex_active = _patch_mosaicbert_flex_alibi(model, mod_bert_layers, device)
+    ac_dtype = _gpu_half_dtype()
+    ac_label = "bf16" if ac_dtype == torch.bfloat16 else "fp16"
 
     def forward_fn(ids, attention_mask: Optional[Any] = None):
         if ids.device.type != device.type:
             ids = ids.to(device)
         with torch.inference_mode(), torch.autocast(
-            device_type="cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")
+            device_type="cuda", dtype=ac_dtype, enabled=(device.type == "cuda")
         ):
             if attention_mask is not None:
                 if attention_mask.device.type != device.type:
@@ -314,9 +327,9 @@ def load_dnabert2(
             return out[0] if isinstance(out, (tuple, list)) else getattr(out, "last_hidden_state", out)
 
     loader_desc = (
-        "MosaicBERT bert_layers.BertModel (flex_attention register ALiBi, bf16; 0 missing keys)"
+        f"MosaicBERT bert_layers.BertModel (flex_attention register ALiBi, {ac_label}; 0 missing keys)"
         if flex_active
-        else "MosaicBERT bert_layers.BertModel (PyTorch ALiBi, bf16 autocast; 0 missing keys)"
+        else f"MosaicBERT bert_layers.BertModel (PyTorch ALiBi, {ac_label} autocast; 0 missing keys)"
     )
     return model, forward_fn, {
         "model_name": model_name,
@@ -349,9 +362,10 @@ def load_generic_hf(
     }[auto_class]
 
     eff_bf16 = bool(use_bf16 or optimize_model)
+    ac_dtype = _gpu_half_dtype()
     load_kw: dict[str, Any] = {"trust_remote_code": True}
     if eff_bf16 and torch.cuda.is_available():
-        load_kw["torch_dtype"] = torch.bfloat16
+        load_kw["torch_dtype"] = ac_dtype
 
     sdpa_active = False
     if optimize_model and torch.cuda.is_available():
@@ -371,7 +385,7 @@ def load_generic_hf(
             ids = ids.to(device)
         with torch.inference_mode(), torch.autocast(
             device_type="cuda",
-            dtype=torch.bfloat16,
+            dtype=ac_dtype,
             enabled=(eff_bf16 and device.type == "cuda"),
         ):
             if attention_mask is not None:

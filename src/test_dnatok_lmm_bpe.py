@@ -68,8 +68,10 @@ def test_persistent_round_trip():
     # Warm up
     enc1.warm_up(["ACGT" * 100, "A" * 200, "ATCGATCG" * 50])
     print(f"  enc1 cache size: {len(enc1.cache)}")
-    # Save
-    path = "/tmp/test_lmm_bpe_cache.bin"
+    import uuid
+    scratch_base = Path(os.environ.get("DNATOK_TEST_SCRATCH") or os.environ.get("TMPDIR") or "/tmp")
+    scratch_base.mkdir(parents=True, exist_ok=True)
+    path = str(scratch_base / f"test_lmm_bpe_cache_{os.getpid()}_{uuid.uuid4().hex[:8]}.bin")
     size, n_entries = enc1.save(path)
     print(f"  save: {size} bytes, {n_entries} entries")
     # Load into fresh encoder
@@ -91,7 +93,6 @@ def test_persistent_round_trip():
         assert False, "should have raised"
     except ValueError as e:
         print(f"  [OK] vocab mismatch correctly detected")
-    Path(path).unlink()
 
 
 def test_stats_and_reset():

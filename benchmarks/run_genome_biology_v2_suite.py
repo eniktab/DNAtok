@@ -1077,6 +1077,70 @@ class _HFWorkerCollate:
         return self._adapter.encode_batch(batch_strs, padding=True)
 
 
+def _run_model_probe_worker(payload_json: str) -> int:
+    """Isolated subprocess probe for hardware/ISA/VRAM model compatibility.
+    Catches sm_80+-only ops (bfloat16, FlashAttention-2, Vortex, mamba_ssm),
+    Volta FP16 numerical overflow, OOM on 32 GB V100, and AMD EPYC SIGILL."""
+    p = json.loads(payload_json)
+    from _common.models import load_model_auto
+
+    tok = load_hf_tokenizer(str(p["mpath"]), local_only=True)
+    adapter = TokenizerAdapter(tok)
+    mod, fwd_fn, info = load_model_auto(str(p["model_ref"]), optimize_model=bool(p.get("optimize_model", False)))
+    win_bp = int(p["win_bp"])
+    b_probe = max(1, min(2, int(p["batch_sz"])))
+    base_seq = ("ACGTACGTAC" * ((win_bp // 10) + 2))[:win_bp]
+    if "glm2" in str(p["spec_name"]).lower():
+        base_seq = base_seq.lower()
+    bi, bm = adapter.encode_batch([base_seq] * b_probe, padding=True)
+    with torch.inference_mode():
+        out = fwd_fn(bi.cuda(), bm.cuda()).float()
+        torch.cuda.synchronize()
+    if not bool(torch.isfinite(out).all().item()):
+        raise RuntimeError(f"Non-finite activations (NaN/Inf) on {torch.cuda.get_device_name(0)}")
+    print("PROBE_RESULT:" + json.dumps({"ok": True, "params": info.get("params", 0), "loader": info.get("loader", "")}), flush=True)
+    del mod
+    return 0
+
+
+def _probe_model_subprocess(
+    spec_name: str,
+    mpath: str,
+    model_ref: str,
+    win_bp: int,
+    batch_sz: int,
+    *,
+    optimize_model: bool = False,
+) -> Tuple[bool, str]:
+    payload = json.dumps({
+        "spec_name": spec_name,
+        "mpath": mpath,
+        "model_ref": model_ref,
+        "win_bp": win_bp,
+        "batch_sz": batch_sz,
+        "optimize_model": optimize_model,
+    })
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--probe-model-json", payload],
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Subprocess hardware probe timed out (>240s)"
+    if proc.returncode == 0:
+        for ln in reversed(proc.stdout.splitlines()):
+            if ln.startswith("PROBE_RESULT:"):
+                return True, ln[len("PROBE_RESULT:"):]
+        return True, "ok"
+    err_lines = [ln.strip() for ln in (proc.stderr + "\n" + proc.stdout).splitlines() if ln.strip()]
+    tail = " | ".join(err_lines[-3:])[:320] if err_lines else f"exit_code={proc.returncode}"
+    if proc.returncode == -4:
+        tail = f"SIGILL (host CPU ISA mismatch on binary wheel): {tail}"
+    return False, f"rc={proc.returncode}: {tail}"
+
+
 def run_module4_e2e_and_dataloader(n_reps: int = 5, out_dir: Optional[Path] = None, resume: bool = False) -> List[Dict[str, Any]]:
     print("\n================ MODULE 4: END-TO-END INFERENCE & DATALOADER PREFETCH (n=5) ================", flush=True)
     from _common.models import load_model_auto
@@ -1121,15 +1185,38 @@ def run_module4_e2e_and_dataloader(n_reps: int = 5, out_dir: Optional[Path] = No
         if mpath is None:
             print(f"  [SKIP] {spec_name} not cached", flush=True)
             continue
+        model_ref = repo_id if "evo2" in spec_name.lower() else str(mpath)
+        probe_ok, probe_msg = _probe_model_subprocess(spec_name, str(mpath), model_ref, win_bp, batch_sz, optimize_model=False)
+        if not probe_ok:
+            print(f"  [UNSUPPORTED-HW] {spec_name} left blank on {torch.cuda.get_device_name(0)}: {probe_msg}", flush=True)
+            e2e_results.append({
+                "spec": spec_name,
+                "repo_id": repo_id,
+                "win_bp": win_bp,
+                "batch_size": batch_sz,
+                "status": "unsupported_hardware",
+                "reason": probe_msg,
+            })
+            if out_dir is not None:
+                with open(out_dir / "checkpoint_m4_partial.json", "w", encoding="utf-8") as f_ck:
+                    json.dump(e2e_results, f_ck, indent=2)
+            continue
         try:
             tok = load_hf_tokenizer(str(mpath), local_only=True)
             adapter = TokenizerAdapter(tok)
             dna = DNATok.from_tokenizer(tok, normalize_case=False, handle_invalid_chars=False)
             configure_dnatok_invalid_handling(adapter, dna)
-            model_ref = repo_id if "evo2" in spec_name.lower() else str(mpath)
             mod, fwd_fn, info = load_model_auto(model_ref)
         except Exception as e:
             print(f"  [WARN] Could not load {spec_name} weights ({type(e).__name__}: {e}); skipping e2e", flush=True)
+            e2e_results.append({
+                "spec": spec_name,
+                "repo_id": repo_id,
+                "win_bp": win_bp,
+                "batch_size": batch_sz,
+                "status": "unsupported_hardware",
+                "reason": f"{type(e).__name__}: {e}",
+            })
             continue
 
         n_frac = 0.0 if "segmentnt" in spec_name.lower() else 0.1
@@ -1340,46 +1427,51 @@ def run_module4_e2e_and_dataloader(n_reps: int = 5, out_dir: Optional[Path] = No
             del mod
             gc.collect()
             torch.cuda.empty_cache()
-            try:
-                mod_opt, fwd_opt, info_opt = load_model_auto(model_ref, optimize_model=True)
-                coopt_loader_desc = info_opt.get("loader")
-                with torch.inference_mode():
-                    out_opt0 = fwd_opt(dn_i0, dn_m0).float()
-                    valid_m0 = dn_m0.bool()
-                    if out_opt0.ndim == 3 and valid_m0.shape == out_opt0.shape[:2]:
-                        vm3 = valid_m0.unsqueeze(-1).expand_as(out_opt0)
-                        coopt_cos_sim = round(
-                            float(torch.nn.functional.cosine_similarity(out_dn[vm3].flatten(), out_opt0[vm3].flatten(), dim=0).item()),
-                            6,
-                        )
-                    else:
-                        coopt_cos_sim = round(
-                            float(torch.nn.functional.cosine_similarity(out_dn.flatten(), out_opt0.flatten(), dim=0).item()),
-                            6,
-                        )
-                    # Warmup (triggers flex_attention / SDPA compilation once before timed reps)
-                    for wi, wm in dna.prefetch_batches(seqs[: min(len(seqs), batch_sz * 2)], batch_sz, device="cuda"):
-                        _ = fwd_opt(wi, wm)
-                    torch.cuda.synchronize()
-                    coopt_s: List[float] = []
-                    for _ in range(n_reps):
-                        sampler.start()
-                        torch.cuda.synchronize()
-                        t0 = time.perf_counter()
-                        for bi_g, bm_g in dna.prefetch_batches(seqs, batch_sz, device="cuda"):
-                            _ = fwd_opt(bi_g, bm_g)
-                        torch.cuda.synchronize()
-                        coopt_s.append(time.perf_counter() - t0)
-                        coopt_pwr = sampler.stop()
-                    coopt_summary = summarize_replicates([total_mbp / s for s in coopt_s])
-                    coopt_speedup_vs_hf8t = round(statistics.mean(hf8_total_s) / statistics.mean(coopt_s), 3)
-                del mod_opt
-                gc.collect()
-                torch.cuda.empty_cache()
+            coopt_ok, coopt_probe_msg = _probe_model_subprocess(spec_name, str(mpath), model_ref, win_bp, batch_sz, optimize_model=True)
+            if not coopt_ok:
+                print(f"    [Note] optimize_model=True unsupported on {spec_name}: {coopt_probe_msg}", flush=True)
                 mod = None
-            except Exception as e_opt:
-                print(f"    [WARN] optimize_model=True skipped on {spec_name}: {e_opt}", flush=True)
-                mod = None
+            else:
+                try:
+                    mod_opt, fwd_opt, info_opt = load_model_auto(model_ref, optimize_model=True)
+                    coopt_loader_desc = info_opt.get("loader")
+                    with torch.inference_mode():
+                        out_opt0 = fwd_opt(dn_i0, dn_m0).float()
+                        valid_m0 = dn_m0.bool()
+                        if out_opt0.ndim == 3 and valid_m0.shape == out_opt0.shape[:2]:
+                            vm3 = valid_m0.unsqueeze(-1).expand_as(out_opt0)
+                            coopt_cos_sim = round(
+                                float(torch.nn.functional.cosine_similarity(out_dn[vm3].flatten(), out_opt0[vm3].flatten(), dim=0).item()),
+                                6,
+                            )
+                        else:
+                            coopt_cos_sim = round(
+                                float(torch.nn.functional.cosine_similarity(out_dn.flatten(), out_opt0.flatten(), dim=0).item()),
+                                6,
+                            )
+                        # Warmup (triggers flex_attention / SDPA compilation once before timed reps)
+                        for wi, wm in dna.prefetch_batches(seqs[: min(len(seqs), batch_sz * 2)], batch_sz, device="cuda"):
+                            _ = fwd_opt(wi, wm)
+                        torch.cuda.synchronize()
+                        coopt_s: List[float] = []
+                        for _ in range(n_reps):
+                            sampler.start()
+                            torch.cuda.synchronize()
+                            t0 = time.perf_counter()
+                            for bi_g, bm_g in dna.prefetch_batches(seqs, batch_sz, device="cuda"):
+                                _ = fwd_opt(bi_g, bm_g)
+                            torch.cuda.synchronize()
+                            coopt_s.append(time.perf_counter() - t0)
+                            coopt_pwr = sampler.stop()
+                        coopt_summary = summarize_replicates([total_mbp / s for s in coopt_s])
+                        coopt_speedup_vs_hf8t = round(statistics.mean(hf8_total_s) / statistics.mean(coopt_s), 3)
+                        del mod_opt
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        mod = None
+                except Exception as e_opt:
+                    print(f"    [WARN] optimize_model=True skipped on {spec_name}: {e_opt}", flush=True)
+                    mod = None
 
         hf1_mbps = [total_mbp / s for s in hf1_total_s]
         hf8_mbps = [total_mbp / s for s in hf8_total_s]
@@ -1521,34 +1613,60 @@ def run_module5_bio_cases(n_reps: int = 5) -> List[Dict[str, Any]]:
         adapter = TokenizerAdapter(tok)
         dna = DNATok.from_tokenizer(tok, normalize_case=False, handle_invalid_chars=False)
         configure_dnatok_invalid_handling(adapter, dna)
-        mod, fwd_fn, info = load_model_auto(mpath)
         chunk = 64
         mbp = (len(ctcf_seqs) * 1000) / 1e6
 
+        # Always measure standalone tokenization even if GPU is too old for the forward pass
         set_hf_threads(8)
+        _ = dna.encode_batch_to_device(ctcf_seqs[:chunk], device="cuda")
+        torch.cuda.synchronize()
+        hf8_tok_s, dn_tok_s, hf8_s, dn_s, dn_pref_s = [], [], [], [], []
+        for _ in range(n_reps):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for i in range(0, len(ctcf_seqs), chunk):
+                bi, bm = adapter.encode_batch(ctcf_seqs[i : i + chunk], padding=True)
+                _ = (bi.cuda(non_blocking=True), bm.cuda(non_blocking=True))
+            torch.cuda.synchronize()
+            hf8_tok_s.append(time.perf_counter() - t0)
+
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for i in range(0, len(ctcf_seqs), chunk):
+                _ = dna.encode_batch_to_device(ctcf_seqs[i : i + chunk], device="cuda")
+            torch.cuda.synchronize()
+            dn_tok_s.append(time.perf_counter() - t0)
+
+        p_ok, p_msg = _probe_model_subprocess(spec_name, mpath, mpath, 1000, chunk, optimize_model=False)
+        if not p_ok:
+            print(f"  [BIO CTCF UNSUPPORTED-HW] {spec_name}: {p_msg}", flush=True)
+            cases_out.append({
+                "case": "ENCODE_GM12878_CTCF_chr21",
+                "model": spec_name,
+                "n_sequences": len(ctcf_seqs),
+                "window_bp": 1000,
+                "total_mbp": round(mbp, 4),
+                "symmetric_100pct_dataset": True,
+                "status": "unsupported_hardware",
+                "reason": p_msg,
+                "hf_8t_tok_sec": summarize_replicates(hf8_tok_s),
+                "dnatok_v2_tok_sec": summarize_replicates(dn_tok_s),
+                "tok_speedup_vs_hf8t": round(statistics.mean(hf8_tok_s) / statistics.mean(dn_tok_s), 2),
+                "hf_8t_sec": None,
+                "dnatok_v2_sec": None,
+                "dnatok_prefetch_sec": None,
+                "dnatok_coopt_sec": None,
+                "e2e_speedup_vs_hf8t": None,
+                "prefetch_e2e_speedup_vs_hf8t": None,
+                "coopt_e2e_speedup_vs_hf8t": None,
+            })
+            continue
+
+        mod, fwd_fn, info = load_model_auto(mpath)
         with torch.inference_mode():
             _ = fwd_fn(*[x.cuda() for x in adapter.encode_batch(ctcf_seqs[:chunk], padding=True)])
-            _ = dna.encode_batch_to_device(ctcf_seqs[:chunk], device="cuda")
             torch.cuda.synchronize()
-            hf8_tok_s, dn_tok_s, hf8_s, dn_s, dn_pref_s = [], [], [], [], []
             for r_i in range(n_reps):
-                # Tokenization-only timing
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                for i in range(0, len(ctcf_seqs), chunk):
-                    bi, bm = adapter.encode_batch(ctcf_seqs[i : i + chunk], padding=True)
-                    _ = (bi.cuda(non_blocking=True), bm.cuda(non_blocking=True))
-                torch.cuda.synchronize()
-                hf8_tok_s.append(time.perf_counter() - t0)
-
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                for i in range(0, len(ctcf_seqs), chunk):
-                    _ = dna.encode_batch_to_device(ctcf_seqs[i : i + chunk], device="cuda")
-                torch.cuda.synchronize()
-                dn_tok_s.append(time.perf_counter() - t0)
-
-                # ABBA counterbalanced end-to-end timing
                 seq_methods = ("hf8", "dn", "dnp") if (r_i % 2 == 0) else ("dnp", "dn", "hf8")
                 for m_tag in seq_methods:
                     torch.cuda.synchronize()
@@ -1574,22 +1692,23 @@ def run_module5_bio_cases(n_reps: int = 5) -> List[Dict[str, Any]]:
         del mod
         torch.cuda.empty_cache()
 
-        # Also measure optimize_model=True (flex_attention ALiBi on DNABERT-2 / SDPA on GROVER)
-        mod_opt, fwd_opt, _ = load_model_auto(mpath, optimize_model=True)
         coopt_s: List[float] = []
-        with torch.inference_mode():
-            for wi, wm in dna.prefetch_batches(ctcf_seqs[: chunk * 2], chunk, device="cuda"):
-                _ = fwd_opt(wi, wm)
-            torch.cuda.synchronize()
-            for _ in range(n_reps):
+        p_opt_ok, _ = _probe_model_subprocess(spec_name, mpath, mpath, 1000, chunk, optimize_model=True)
+        if p_opt_ok:
+            mod_opt, fwd_opt, _ = load_model_auto(mpath, optimize_model=True)
+            with torch.inference_mode():
+                for wi, wm in dna.prefetch_batches(ctcf_seqs[: chunk * 2], chunk, device="cuda"):
+                    _ = fwd_opt(wi, wm)
                 torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                for bi_g, bm_g in dna.prefetch_batches(ctcf_seqs, chunk, device="cuda"):
-                    _ = fwd_opt(bi_g, bm_g)
-                torch.cuda.synchronize()
-                coopt_s.append(time.perf_counter() - t0)
-        del mod_opt
-        torch.cuda.empty_cache()
+                for _ in range(n_reps):
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    for bi_g, bm_g in dna.prefetch_batches(ctcf_seqs, chunk, device="cuda"):
+                        _ = fwd_opt(bi_g, bm_g)
+                    torch.cuda.synchronize()
+                    coopt_s.append(time.perf_counter() - t0)
+            del mod_opt
+            torch.cuda.empty_cache()
 
         cases_out.append({
             "case": "ENCODE_GM12878_CTCF_chr21",
@@ -1604,15 +1723,14 @@ def run_module5_bio_cases(n_reps: int = 5) -> List[Dict[str, Any]]:
             "hf_8t_sec": summarize_replicates(hf8_s),
             "dnatok_v2_sec": summarize_replicates(dn_s),
             "dnatok_prefetch_sec": summarize_replicates(dn_pref_s),
-            "dnatok_coopt_sec": summarize_replicates(coopt_s),
+            "dnatok_coopt_sec": summarize_replicates(coopt_s) if coopt_s else None,
             "e2e_speedup_vs_hf8t": round(statistics.mean(hf8_s) / statistics.mean(dn_s), 3),
             "prefetch_e2e_speedup_vs_hf8t": round(statistics.mean(hf8_s) / statistics.mean(dn_pref_s), 3),
-            "coopt_e2e_speedup_vs_hf8t": round(statistics.mean(hf8_s) / statistics.mean(coopt_s), 3),
+            "coopt_e2e_speedup_vs_hf8t": round(statistics.mean(hf8_s) / statistics.mean(coopt_s), 3) if coopt_s else None,
         })
         print(
             f"  [BIO CTCF] {spec_name:18s} n={len(ctcf_seqs):4d} ({mbp:.2f} Mbp) | tok_sp={cases_out[-1]['tok_speedup_vs_hf8t']:5.1f}x | "
-            f"HF8T={statistics.mean(hf8_s):.3f}s | DNv2={statistics.mean(dn_s):.3f}s ({cases_out[-1]['e2e_speedup_vs_hf8t']:.2f}x) | "
-            f"coopt={statistics.mean(coopt_s):.3f}s ({cases_out[-1]['coopt_e2e_speedup_vs_hf8t']:.2f}x)",
+            f"HF8T={statistics.mean(hf8_s):.3f}s | DNv2={statistics.mean(dn_s):.3f}s ({cases_out[-1]['e2e_speedup_vs_hf8t']:.2f}x)",
             flush=True,
         )
 
@@ -1651,32 +1769,58 @@ def run_module5_bio_cases(n_reps: int = 5) -> List[Dict[str, Any]]:
         adapter = TokenizerAdapter(tok)
         dna = DNATok.from_tokenizer(tok, normalize_case=False, handle_invalid_chars=False)
         configure_dnatok_invalid_handling(adapter, dna)
-        mod, fwd_fn, _ = load_model_auto(repo_id if "evo2" in spec_name.lower() else mpath)
         sub_seqs = clinvar_seqs[:256] if "evo2" in spec_name.lower() else clinvar_seqs
         mbp = (len(sub_seqs) * 4096) / 1e6
 
         set_hf_threads(8)
+        _ = dna.encode_batch_to_device(sub_seqs[:chunk], device="cuda")
+        torch.cuda.synchronize()
+        hf8_tok_s, dn_tok_s, hf8_s, dn_s, dn_pref_s = [], [], [], [], []
+        for _ in range(n_reps):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for i in range(0, len(sub_seqs), chunk):
+                bi, bm = adapter.encode_batch(sub_seqs[i : i + chunk], padding=True)
+                _ = (bi.cuda(non_blocking=True), bm.cuda(non_blocking=True))
+            torch.cuda.synchronize()
+            hf8_tok_s.append(time.perf_counter() - t0)
+
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for i in range(0, len(sub_seqs), chunk):
+                _ = dna.encode_batch_to_device(sub_seqs[i : i + chunk], device="cuda")
+            torch.cuda.synchronize()
+            dn_tok_s.append(time.perf_counter() - t0)
+
+        mref_cv = repo_id if "evo2" in spec_name.lower() else mpath
+        p_ok, p_msg = _probe_model_subprocess(spec_name, mpath, mref_cv, 4096, chunk, optimize_model=False)
+        if not p_ok:
+            print(f"  [BIO CLINVAR UNSUPPORTED-HW] {spec_name}: {p_msg}", flush=True)
+            cases_out.append({
+                "case": "ClinVar_chr17_SNV_4kbp_RefAlt",
+                "model": spec_name,
+                "n_sequences": len(sub_seqs),
+                "window_bp": 4096,
+                "total_mbp": round(mbp, 4),
+                "symmetric_100pct_dataset": True,
+                "status": "unsupported_hardware",
+                "reason": p_msg,
+                "hf_8t_tok_sec": summarize_replicates(hf8_tok_s),
+                "dnatok_v2_tok_sec": summarize_replicates(dn_tok_s),
+                "tok_speedup_vs_hf8t": round(statistics.mean(hf8_tok_s) / statistics.mean(dn_tok_s), 2),
+                "hf_8t_sec": None,
+                "dnatok_v2_sec": None,
+                "dnatok_prefetch_sec": None,
+                "e2e_speedup_vs_hf8t": None,
+                "prefetch_e2e_speedup_vs_hf8t": None,
+            })
+            continue
+
+        mod, fwd_fn, _ = load_model_auto(mref_cv)
         with torch.inference_mode():
             _ = fwd_fn(*[x.cuda() for x in adapter.encode_batch(sub_seqs[:chunk], padding=True)])
-            _ = dna.encode_batch_to_device(sub_seqs[:chunk], device="cuda")
             torch.cuda.synchronize()
-            hf8_tok_s, dn_tok_s, hf8_s, dn_s, dn_pref_s = [], [], [], [], []
             for r_i in range(n_reps):
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                for i in range(0, len(sub_seqs), chunk):
-                    bi, bm = adapter.encode_batch(sub_seqs[i : i + chunk], padding=True)
-                    _ = (bi.cuda(non_blocking=True), bm.cuda(non_blocking=True))
-                torch.cuda.synchronize()
-                hf8_tok_s.append(time.perf_counter() - t0)
-
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                for i in range(0, len(sub_seqs), chunk):
-                    _ = dna.encode_batch_to_device(sub_seqs[i : i + chunk], device="cuda")
-                torch.cuda.synchronize()
-                dn_tok_s.append(time.perf_counter() - t0)
-
                 seq_methods = ("hf8", "dn", "dnp") if (r_i % 2 == 0) else ("dnp", "dn", "hf8")
                 for m_tag in seq_methods:
                     torch.cuda.synchronize()
@@ -1742,31 +1886,56 @@ def run_module5_bio_cases(n_reps: int = 5) -> List[Dict[str, Any]]:
         adapter = TokenizerAdapter(tok)
         dna = DNATok.from_tokenizer(tok, normalize_case=False, handle_invalid_chars=False)
         configure_dnatok_invalid_handling(adapter, dna)
-        mod, fwd_fn, _ = load_model_auto(mpath)
         mbp = (len(tile_seqs) * win_c) / 1e6
 
         set_hf_threads(8)
+        _ = dna.encode_batch_to_device(tile_seqs[:chunk], device="cuda")
+        torch.cuda.synchronize()
+        hf8_tok_s, dn_tok_s, hf8_s, dn_s, dn_pref_s = [], [], [], [], []
+        for _ in range(n_reps):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for i in range(0, len(tile_seqs), chunk):
+                bi, bm = adapter.encode_batch(tile_seqs[i : i + chunk], padding=True)
+                _ = (bi.cuda(non_blocking=True), bm.cuda(non_blocking=True))
+            torch.cuda.synchronize()
+            hf8_tok_s.append(time.perf_counter() - t0)
+
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for i in range(0, len(tile_seqs), chunk):
+                _ = dna.encode_batch_to_device(tile_seqs[i : i + chunk], device="cuda")
+            torch.cuda.synchronize()
+            dn_tok_s.append(time.perf_counter() - t0)
+
+        p_ok, p_msg = _probe_model_subprocess(spec_name, mpath, mpath, win_c, chunk, optimize_model=False)
+        if not p_ok:
+            print(f"  [BIO CHR21 UNSUPPORTED-HW] {spec_name}: {p_msg}", flush=True)
+            cases_out.append({
+                "case": "hg38_chr21q_Contiguous_Tiling",
+                "model": spec_name,
+                "n_sequences": len(tile_seqs),
+                "window_bp": win_c,
+                "total_mbp": round(mbp, 4),
+                "symmetric_100pct_dataset": True,
+                "status": "unsupported_hardware",
+                "reason": p_msg,
+                "hf_8t_tok_sec": summarize_replicates(hf8_tok_s),
+                "dnatok_v2_tok_sec": summarize_replicates(dn_tok_s),
+                "tok_speedup_vs_hf8t": round(statistics.mean(hf8_tok_s) / statistics.mean(dn_tok_s), 2),
+                "hf_8t_sec": None,
+                "dnatok_v2_sec": None,
+                "dnatok_prefetch_sec": None,
+                "e2e_speedup_vs_hf8t": None,
+                "prefetch_e2e_speedup_vs_hf8t": None,
+            })
+            continue
+
+        mod, fwd_fn, _ = load_model_auto(mpath)
         with torch.inference_mode():
             _ = fwd_fn(*[x.cuda() for x in adapter.encode_batch(tile_seqs[:chunk], padding=True)])
-            _ = dna.encode_batch_to_device(tile_seqs[:chunk], device="cuda")
             torch.cuda.synchronize()
-            hf8_tok_s, dn_tok_s, hf8_s, dn_s, dn_pref_s = [], [], [], [], []
             for r_i in range(n_reps):
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                for i in range(0, len(tile_seqs), chunk):
-                    bi, bm = adapter.encode_batch(tile_seqs[i : i + chunk], padding=True)
-                    _ = (bi.cuda(non_blocking=True), bm.cuda(non_blocking=True))
-                torch.cuda.synchronize()
-                hf8_tok_s.append(time.perf_counter() - t0)
-
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                for i in range(0, len(tile_seqs), chunk):
-                    _ = dna.encode_batch_to_device(tile_seqs[i : i + chunk], device="cuda")
-                torch.cuda.synchronize()
-                dn_tok_s.append(time.perf_counter() - t0)
-
                 seq_methods = ("hf8", "dn", "dnp") if (r_i % 2 == 0) else ("dnp", "dn", "hf8")
                 for m_tag in seq_methods:
                     torch.cuda.synchronize()
@@ -1820,7 +1989,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--replicates", type=int, default=5)
     ap.add_argument("--resume", action="store_true", help="Reuse existing checkpoint_m*.json files if present")
+    ap.add_argument("--modules", type=str, default="all", help="Comma-separated subset of m1,m2,m3,m4,m5 or 'all'")
     ap.add_argument("--hf-worker-json", type=str, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--probe-model-json", type=str, default=None, help=argparse.SUPPRESS)
     ap.add_argument(
         "--out-dir",
         type=Path,
@@ -1829,6 +2000,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.hf_worker_json:
         return _run_hf_subprocess_worker(args.hf_worker_json)
+    if args.probe_model_json:
+        return _run_model_probe_worker(args.probe_model_json)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     out_json = args.out_dir / "master_results_v2.json"
@@ -1870,11 +2043,12 @@ def main() -> int:
         print(f"[CHECKPOINT] Saved {ck}", flush=True)
         return res
 
-    m1 = _run_or_load("m1", lambda: run_module1_exactness(chr21_1k))
-    m2 = _run_or_load("m2", lambda: run_module2_pretokenization(n_reps=args.replicates))
-    m3 = _run_or_load("m3", lambda: run_module3_ablations(n_reps=args.replicates))
-    m4 = _run_or_load("m4", lambda: run_module4_e2e_and_dataloader(n_reps=args.replicates, out_dir=args.out_dir, resume=args.resume))
-    m5 = _run_or_load("m5", lambda: run_module5_bio_cases(n_reps=args.replicates))
+    want_mods = {"m1", "m2", "m3", "m4", "m5"} if args.modules == "all" else {x.strip().lower() for x in args.modules.split(",") if x.strip()}
+    m1 = _run_or_load("m1", lambda: run_module1_exactness(chr21_1k)) if "m1" in want_mods else {"total_models": 0, "total_sequences_verified": 0, "total_mismatches": 0, "per_model": []}
+    m2 = _run_or_load("m2", lambda: run_module2_pretokenization(n_reps=args.replicates)) if "m2" in want_mods else []
+    m3 = _run_or_load("m3", lambda: run_module3_ablations(n_reps=args.replicates)) if "m3" in want_mods else {}
+    m4 = _run_or_load("m4", lambda: run_module4_e2e_and_dataloader(n_reps=args.replicates, out_dir=args.out_dir, resume=args.resume)) if "m4" in want_mods else []
+    m5 = _run_or_load("m5", lambda: run_module5_bio_cases(n_reps=args.replicates)) if "m5" in want_mods else []
 
     peak_gpu_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3)
     peak_rss_gb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024), 3)
@@ -1920,6 +2094,9 @@ def main() -> int:
                     "hf8t_tok_share_pct", "dnatok_v2_tok_share_pct", "speedup_vs_hf1t", "speedup_vs_hf8t",
                     "speedup_vs_dl4w", "logit_max_abs_diff", "joules_per_mbp_hf8t", "joules_per_mbp_dnatok_v2"])
         for r in m4:
+            if r.get("status") == "unsupported_hardware":
+                w.writerow([r["spec"], "", r["win_bp"], r["batch_size"], "", "", "", "", "", "", "", "", "", "", "", ""])
+                continue
             w.writerow([
                 r["spec"], r["params"], r["win_bp"], r["batch_size"],
                 round(r["hf_1t_e2e_mbps"]["mean"], 3), round(r["hf_8t_e2e_mbps"]["mean"], 3),
