@@ -43,6 +43,10 @@ class ParityCertificate:
     verified_exact: bool
     elapsed_sec: float
 
+    @property
+    def backend(self) -> str:
+        return self.selected_backend
+
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
 

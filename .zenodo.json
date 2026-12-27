@@ -1,0 +1,37 @@
+{
+  "title": "DNAtok: Eliminating host-side tokenization bottlenecks in genomic foundation models (v2.2.0)",
+  "upload_type": "software",
+  "license": "Apache-2.0",
+  "version": "2.2.0",
+  "description": "Bit-identical GPU tokenization runtime, C++17 zero-copy staging, and overlapping-window wavefront CUDA BPE / fused k-mer / single-nucleotide lookup kernels across 19 open-weight configurations (16 genomic foundation-model families), including cross-architecture benchmark artifacts on NVIDIA Grace Blackwell GB10, Hopper H200, and Ampere A100.",
+  "creators": [
+    {
+      "name": "Niktab, Eli",
+      "affiliation": "John Curtin School of Medical Research, Australian National University"
+    },
+    {
+      "name": "Patel, Hardip",
+      "affiliation": "John Curtin School of Medical Research, Australian National University"
+    }
+  ],
+  "keywords": [
+    "genomics",
+    "genomic foundation models",
+    "tokenization",
+    "CUDA",
+    "byte-pair encoding",
+    "bioinformatics"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/eniktab/DNAtok",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "10.48550/arXiv.2601.05531",
+      "relation": "isCitedBy",
+      "scheme": "doi"
+    }
+  ]
+}

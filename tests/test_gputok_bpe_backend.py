@@ -21,8 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import dnatok_compat  # noqa: F401
 from benchmarks.model_registry import MODEL_SPECS, resolve_model_path
@@ -65,8 +63,14 @@ def _build_backend(model_name: str, engine: str = "gputok"):
         pytest.skip(f"{model_name} not in registry")
     p = resolve_model_path(spec)
     if p is None:
-        pytest.skip(f"{model_name} cache missing")
-    tok = load_hf_tokenizer(str(p))
+        if os.environ.get("HF_HUB_OFFLINE", "0") in ("1", "true") or not getattr(spec, "hf_repo", None):
+            pytest.skip(f"{model_name} cache missing")
+        try:
+            tok = load_hf_tokenizer(spec.hf_repo, local_only=False)
+        except Exception as exc:
+            pytest.skip(f"{model_name} unavailable: {exc}")
+    else:
+        tok = load_hf_tokenizer(str(p))
     from src.gputok_bpe_backend import GPUTokBPEBackend
     try:
         backend = GPUTokBPEBackend(tok, engine=engine)
@@ -521,8 +525,14 @@ def test_dnatok_discover_builds_bpe_backend(model_name):
         pytest.skip(f"{model_name} not in registry")
     p = resolve_model_path(spec)
     if p is None:
-        pytest.skip(f"{model_name} cache missing")
-    tok = load_hf_tokenizer(str(p))
+        if os.environ.get("HF_HUB_OFFLINE", "0") in ("1", "true") or not getattr(spec, "hf_repo", None):
+            pytest.skip(f"{model_name} cache missing")
+        try:
+            tok = load_hf_tokenizer(spec.hf_repo, local_only=False)
+        except Exception as exc:
+            pytest.skip(f"{model_name} unavailable: {exc}")
+    else:
+        tok = load_hf_tokenizer(str(p))
 
     class _Emb:
         def __init__(self, t):
@@ -552,8 +562,14 @@ def test_dnatok_encode_batch_to_ids_via_bpe_backend(model_name):
         pytest.skip(f"{model_name} not in registry")
     p = resolve_model_path(spec)
     if p is None:
-        pytest.skip(f"{model_name} cache missing")
-    tok = load_hf_tokenizer(str(p))
+        if os.environ.get("HF_HUB_OFFLINE", "0") in ("1", "true") or not getattr(spec, "hf_repo", None):
+            pytest.skip(f"{model_name} cache missing")
+        try:
+            tok = load_hf_tokenizer(spec.hf_repo, local_only=False)
+        except Exception as exc:
+            pytest.skip(f"{model_name} unavailable: {exc}")
+    else:
+        tok = load_hf_tokenizer(str(p))
 
     class _Emb:
         def __init__(self, t):
@@ -603,8 +619,14 @@ def test_dnatok_embed_from_strings_uses_backend(model_name):
         pytest.skip(f"{model_name} not in registry")
     p = resolve_model_path(spec)
     if p is None:
-        pytest.skip(f"{model_name} cache missing")
-    tok = load_hf_tokenizer(str(p))
+        if os.environ.get("HF_HUB_OFFLINE", "0") in ("1", "true") or not getattr(spec, "hf_repo", None):
+            pytest.skip(f"{model_name} cache missing")
+        try:
+            tok = load_hf_tokenizer(spec.hf_repo, local_only=False)
+        except Exception as exc:
+            pytest.skip(f"{model_name} unavailable: {exc}")
+    else:
+        tok = load_hf_tokenizer(str(p))
 
     class _Emb:
         def __init__(self, t):

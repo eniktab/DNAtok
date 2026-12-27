@@ -194,13 +194,33 @@ def check_prose_and_table_consistency(
 
     assert "609 to" not in main_txt and "610 to 32{,}000 tokens" in main_txt, "Vocab min 610 check failed"
     assert not re.search(r"accelerat(?:ed|ing)[^.;\n]{0,60}\b0\.\d+", main_txt + "\n" + sup_txt), "Found 'accelerated by 0.xx' contradiction!"
-    assert "0.9947$--$0.9960" in main_txt, "Cosine similarity range missing"
+    assert "0.9896$--$0.9960" in main_txt, "Harmonized MosaicBERT bfloat16 cosine range missing"
     assert "+9.6\\%" in main_txt, "Energy thermal range missing"
-    assert "79 of 79 checks" in main_txt and "79 \\texttt{pytest}" in main_txt, "79 pytest count missing in main_01.tex"
-    assert "passed all 79 tests" in sup_txt, "sup_01.tex 79 tests check failed"
+    assert "\\textbf{Background:}" in main_txt and "\\textbf{Results:}" in main_txt and "\\textbf{Conclusions:}" in main_txt, "Structured 3-part Abstract missing"
+    assert "A Preprint" not in (pkg / "arxiv.sty").read_text(encoding="utf-8"), "'A Preprint' header still present in arxiv.sty"
+    assert "2{,}592.1" not in main_txt and "5{,}336" not in main_txt, "Unbacked 2,592.1 / 5,336x claim still present"
+    assert "1{,}606.1~\\Mbps{}" in main_txt and "3{,}121$\\times$" in main_txt, "Verified Fig. 4b peak 1,606.1 Mbp/s / 3,121x missing"
+    assert "141.8--148.0~\\Mbps{}" in main_txt and "145.1~\\Mbps{}" in main_txt and "140.3~\\Mbps{}" in main_txt, "Layer-0 verified ordering missing"
+    assert "25.1 (25.2) / 4.4 (4.5)" in s9_txt, "Table S9 verified tiktoken 0.12 numbers missing"
+    assert "29.3$\\times$" in main_txt and "15.6$\\times$" in main_txt, "main_01.tex verified tiktoken 0.12 speedups missing"
+    assert "32~KB" in main_txt and "2^{\\lceil \\log_2(2R + 16) \\rceil}" in main_txt, "Aligned CUDA kernel constants missing"
     assert "rank~0 $\\texttt{AT} \\to \\texttt{AT}$, rank~1 $\\texttt{CA} \\to \\texttt{CA}$" in sup_txt, "ACGTAGCAT rank 0/1 order check failed"
     assert "\\texttt{ACGTT}" in sup_txt and "test\\_cosci\\_duplicate\\_output\\_wavefront\\_acgtt" in sup_txt, "ACGTT proof check failed"
-    assert "**79** automated `pytest` checks" in rd_txt, "README 79 pytest check failed"
+
+    # Verify V100* empty column is completely removed from Tables S1, S2, S3, S10 and no 0.0 cells exist
+    for tbl_name, tbl_s in (("Table S1", s1_txt), ("Table S2", s2_txt), ("Table S3", s3_txt), ("Table S10", s10_txt)):
+        assert "V100$^{*}$" not in tbl_s and "V100*" not in tbl_s, f"{tbl_name} still contains empty V100* column!"
+        assert not re.search(r"&\s*0\.0(?:/0\.0|\s*\()", tbl_s), f"{tbl_name} contains zero-rounded 0.0 cell!"
+    assert "0.007/0.007" in s1_txt and "0.012/0.012" in s1_txt and "3$\\to$99\\%" in s1_txt, "Table S1 3-decimal <0.1 cells or pure exact H200 NTv3-8M GPU% missing"
+
+    # Verify 0 broken 404 URLs in manual.bib and 0 forbidden strings across Overleaf package & README
+    bib_s = (pkg / "bibs/manual.bib").read_text(encoding="utf-8")
+    assert "gpu-subword-tokenizer" not in bib_s and "2312.00752" in bib_s and "Uncovering the Genomic Manifold" in bib_s, "manual.bib fixes missing"
+    forbidden_tokens = ("[org]", "[yyyy]", "TODO before submission", "KevTok", "gadi_runbook", "/g/data/te53/en9803")
+    for tf in list(pkg.rglob("*.tex")) + list(pkg.rglob("*.bib")) + [readme_path]:
+        content = tf.read_text(encoding="utf-8")
+        for ft in forbidden_tokens:
+            assert ft not in content, f"Forbidden string {ft!r} found in {tf}"
 
     # Verify Table S9 DNAtok numbers
     db_g = {(r["B"], r["L"]): r for r in gb10["module3_ablations"]["bpe_grid_ablations"] if r["model"] == "DNABERT2_117M"}
@@ -208,34 +228,44 @@ def check_prose_and_table_consistency(
     for req_key in ("niktab2026dnatokenizer", "siavashi2026graphtok", "roed2026gigatoken", "kejzman2026fastokens", "zhang2026sievetok", "kovilur2026llbpe", "zhang2026toktier"):
         assert req_key in s9_txt, f"Table S9 missing citation {req_key}"
 
-    # Verify GB10, H200, and A100 Module 2 numbers appear in Table 1 & Table S2
+    # Verify GB10, H200, and A100 Module 2 numbers appear in Table 1 & Table S2 (with {,} thousands separators)
+    def _tex_f1(v: float) -> str:
+        return f"{v:,.1f}".replace(",", "{,}")
+
     h200_m2 = {r["spec"]: r for r in h200["module2_pretokenization_19_sota"]} if h200 else {}
     a100_m2 = {r["spec"]: r for r in a100["module2_pretokenization_19_sota"]} if a100 else {}
     for r in gb10["module2_pretokenization_19_sota"]:
         sp = r["spec"]
         disp = r["display"]
-        pre_t1 = f"{r['speedup_vs_best_hf']:.1f}$\\times$"
-        gb_cell = f"{r['dnatok_v2_mbps']['mean']:.1f} ({r['speedup_vs_best_hf']:.1f}$\\times$)"
+        pre_t1 = f"{_tex_f1(r['speedup_vs_best_hf'])}$\\times$"
+        gb_cell = f"{_tex_f1(r['dnatok_v2_mbps']['mean'])} ({_tex_f1(r['speedup_vs_best_hf'])}$\\times$)"
         assert disp in t1_txt and pre_t1 in t1_txt, f"Table 1 missing {disp} / {pre_t1}"
         assert disp in s2_txt and gb_cell in s2_txt, f"Table S2 missing GB10 {disp} / {gb_cell}"
         assert disp in s10_txt, f"Table S10 missing {disp}"
         if sp in h200_m2:
             rh = h200_m2[sp]
-            h_cell = f"{rh['dnatok_v2_mbps']['mean']:.1f} ({rh['speedup_vs_best_hf']:.1f}$\\times$)"
+            h_cell = f"{_tex_f1(rh['dnatok_v2_mbps']['mean'])} ({_tex_f1(rh['speedup_vs_best_hf'])}$\\times$)"
             assert h_cell in s2_txt, f"Table S2 missing H200 {disp} / {h_cell}"
         if sp in a100_m2:
             ra = a100_m2[sp]
-            a_cell = f"{ra['dnatok_v2_mbps']['mean']:.1f} ({ra['speedup_vs_best_hf']:.1f}$\\times$)"
+            a_cell = f"{_tex_f1(ra['dnatok_v2_mbps']['mean'])} ({_tex_f1(ra['speedup_vs_best_hf'])}$\\times$)"
             assert a_cell in s2_txt, f"Table S2 missing A100 {disp} / {a_cell}"
 
-    # Verify GB10, H200, and A100 Module 4 rows in Table S1 and Module 5 rows in Table S3
+    # Verify GB10, H200, and A100 Module 4 rows in Table S1 (with 3-decimal <0.1 Mbp/s formatting) and Module 5 rows in Table S3
+    def _fmt_mbps(val: float) -> str:
+        if val >= 1.0:
+            return f"{val:.1f}"
+        if val >= 0.1:
+            return f"{val:.2f}"
+        return f"{val:.3f}"
+
     h200_m4 = {r["spec"]: r for r in h200["module4_e2e_and_dataloader"] if r.get("status", "ok") == "ok"} if h200 else {}
     a100_m4 = {r["spec"]: r for r in a100["module4_e2e_and_dataloader"] if r.get("status", "ok") == "ok"} if a100 else {}
     for r in gb10["module4_e2e_and_dataloader"]:
         sp = r["spec"]
-        dn_cell = f"{r['dnatok_v2_e2e_mbps']['mean']:.1f} ({r['e2e_speedup_vs_hf8t']:.2f}$\\times$)"
-        pr_cell = f"{r['dnatok_prefetch_e2e_mbps']['mean']:.1f} ({r['prefetch_speedup_vs_hf8t']:.2f}$\\times$)"
-        assert dn_cell in s1_txt and pr_cell in s1_txt, f"Table S1 mismatch for GB10 {sp}"
+        dn_cell = f"{_fmt_mbps(r['dnatok_v2_e2e_mbps']['mean'])} ({r['e2e_speedup_vs_hf8t']:.2f}$\\times$)"
+        pr_cell = f"{_fmt_mbps(r['dnatok_prefetch_e2e_mbps']['mean'])} ({r['prefetch_speedup_vs_hf8t']:.2f}$\\times$)"
+        assert dn_cell in s1_txt and pr_cell in s1_txt, f"Table S1 mismatch for GB10 {sp}: expected {dn_cell!r} and {pr_cell!r}"
         if sp in h200_m4:
             rh = h200_m4[sp]
             h_sp = max(float(rh["e2e_speedup_vs_hf8t"]), float(rh.get("prefetch_speedup_vs_hf8t") or 0.0))

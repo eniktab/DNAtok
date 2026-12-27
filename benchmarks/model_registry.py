@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import yaml
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
@@ -32,8 +35,11 @@ class ConfigDiscovery:
         for cfg_path in candidates:
             if cfg_path.exists():
                 try:
+                    if yaml is None:
+                        break
                     with open(cfg_path, "r", encoding="utf-8") as f:
-                        self.config = yaml.safe_load(f) or {}
+                        raw_cfg = yaml.safe_load(f) or {}
+                    self.config = {k: os.path.expandvars(str(v)) for k, v in raw_cfg.items()}
                     print(f"[ModelRegistry] Loaded registry config: {cfg_path}")
                     return
                 except Exception as e:
@@ -54,9 +60,9 @@ class ConfigDiscovery:
 
 _DISCOVERY = ConfigDiscovery()
 HF_CACHE_DEFAULT = (
-    "/g/data/te53/en9803/data/scratch/hf-cache"
-    if os.path.isdir("/g/data/te53/en9803")
-    else os.path.join(os.environ.get("XDG_CACHE_HOME") or ".cache", "huggingface")
+    os.environ.get("DNATOK_MODEL_CACHE_DIR")
+    or os.environ.get("HF_HOME")
+    or os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "huggingface")
 )
 
 
@@ -381,8 +387,8 @@ def resolve_model_path(spec: ModelSpec, cache_root: Optional[Path] = None) -> Op
             for part in raw.split(":"):
                 if part.strip():
                     roots.append(Path(part.strip()))
-    if os.path.isdir("/g/data/te53/en9803/data/scratch/hf-cache"):
-        roots.append(Path("/g/data/te53/en9803/data/scratch/hf-cache"))
+    if os.environ.get("DNATOK_MODEL_CACHE_DIR") and os.path.isdir(os.environ["DNATOK_MODEL_CACHE_DIR"]):
+        roots.append(Path(os.environ["DNATOK_MODEL_CACHE_DIR"]))
 
     for root in roots:
         for path in iter_candidate_paths(spec, root):

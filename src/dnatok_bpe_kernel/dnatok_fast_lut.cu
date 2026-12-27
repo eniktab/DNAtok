@@ -1,4 +1,4 @@
-// DNAtok v3 Fast LUT & Layer-0 Fused CUDA Extension (dnatok_fast_lut.cu)
+// DNAtok v2.2 Fast LUT & Layer-0 Fused CUDA Extension (dnatok_fast_lut.cu)
 //
 // Zero external dependencies beyond PyTorch + CUDA 12/13 (<cub/cub.cuh>).
 // Provides three high-throughput GPU-native subsystems:
@@ -1552,7 +1552,7 @@ private:
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.doc() = "DNAtok v3 zero-copy 1-nt LUT, single-pass fixed/phase-shifting k-mer, and Layer-0 __shared__ + __stcs embed";
+  m.doc() = "DNAtok v2.2 zero-copy 1-nt LUT, single-pass fixed/phase-shifting k-mer, and Layer-0 __shared__ + __stcs embed";
   pybind11::class_<DNATokFastLUT>(m, "DNATokFastLUT")
       .def(pybind11::init<>())
       .def("encode_1nt_py_batch", &DNATokFastLUT::encode_1nt_py_batch,

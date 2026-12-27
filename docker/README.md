@@ -1,88 +1,54 @@
-# DNAtok Docker image
+# DNAtok Container Images (Docker & Apptainer)
 
-Plug-and-play GPU tokenisation for all 21 supported genomic FM variants.
+Prebuilt, self-contained CUDA container images covering all 19 validated open-weight configurations across 16 genomic foundation-model families, with ahead-of-time (AOT) compiled CUDA fatbins (`dnatok_bpe_v2` and `dnatok_fast_lut_v3`) for `<1 ms` startup and zero runtime `nvcc` requirement.
 
-## Quick start
-
-```bash
-# Build (one-time)
-docker build -t dnatok:dev -f docker/Dockerfile .
-
-# Or pull (when we publish)
-docker pull ghcr.io/[org]/dnatok:v1.0
-
-# Run the cross-model correctness gate
-# NOTE: mount HF cache as read-write (default) so transformers can
-# extract dynamic modules for tokenisers like Caduceus that ship
-# trust_remote_code Python files.
-docker run --rm --gpus all \
-    -v $(pwd)/.hf-cache:/work/.hf-cache \
-    dnatok:dev bash -c "
-        python3 tests/test_gputok_bpe_backend.py
-"
-
-# Run a biological case study
-docker run --rm --gpus all \
-    -v $(pwd)/.hf-cache:/work/.hf-cache \
-    -v $(pwd)/results:/work/results \
-    dnatok:dev bash bio_examples/01_evo2_clinvar_variants/run.sh
-```
-
-## What's inside
-
-- NVIDIA NGC PyTorch 25.10 base (CUDA 12.6, cuDNN, NCCL, Triton).
-- DNAtok source under `/work` with editable install.
-- gpu-tokenizer headers (cuCollections + CCCL) vendored under
-  `/opt/gpu-tokenizer` and exposed via `GPUTOK_DIR`.
-- transformers + tokenizers + huggingface_hub.
-- biopython + pysam for the biological case studies (FASTA, VCF,
-  BED, ChIP-seq narrowPeak).
-
-## What's NOT inside
-
-- Model weights — these download to `/work/.hf-cache` on first use.
-  Mount that path from the host so the cache persists between runs
-  and so multiple containers share it.
-- A specific CUDA arch — the kernel JIT-compiles for whatever arch
-  the host GPU exposes on first use. We've tested sm_70 / sm_80 /
-  sm_90 / sm_121.
-
-## Singularity / Apptainer
+## 1. Pull Public Image from GitHub Container Registry (GHCR)
 
 ```bash
-singularity build dnatok.sif docker-daemon://dnatok:dev
-# or, from a published image:
-singularity pull docker://ghcr.io/[org]/dnatok:v1.0
+docker pull ghcr.io/eniktab/dnatok:latest
 
-apptainer run --nv -B $HF_HOME:/work/.hf-cache dnatok.sif \
-    python3 tests/test_gputok_bpe_backend.py
+# Zero-network GPU & kernel health check:
+docker run --rm --gpus all ghcr.io/eniktab/dnatok:latest dnatok doctor
+
+# Interactive demo with persistent host Hugging Face cache:
+mkdir -p .hf-cache
+docker run --rm --gpus all -v "$(pwd)/.hf-cache:/work/.hf-cache" \
+    ghcr.io/eniktab/dnatok:latest \
+    dnatok demo --model zhihan1996/DNABERT-2-117M
 ```
 
-## Reproducing the paper figures
+## 2. Two Container Targets
+
+| File | Base Image | Target GPUs | Purpose |
+| :--- | :--- | :--- | :--- |
+| `docker/Dockerfile` | `pytorch/pytorch:2.6.0-cuda12.6-cudnn9-devel` | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90+PTX` | Compact (~5 GB), license-clean default image published to `ghcr.io/eniktab/dnatok:latest` / `:v2.2.0`. |
+| `docker/Dockerfile.ngc` | `nvcr.io/nvidia/pytorch:25.11-py3` (CUDA 13.0) | `sm_80`–`sm_121+PTX` (incl. Grace Blackwell GB10 & Hopper H200) | Exact manuscript benchmark reproduction environment including `evo2` / `vortex`. |
+| `docker/dnatok.def` | `nvcr.io/nvidia/pytorch:25.11-py3` | `sm_80`–`sm_121+PTX` | Rootless HPC Singularity / Apptainer `.sif` recipe for Slurm and PBS Pro clusters. |
+
+## 3. Build Locally
 
 ```bash
-# Figure 2a — bit-identical correctness gate
-docker run --rm --gpus all -v $HF_HOME:/work/.hf-cache \
-    dnatok:dev python3 tests/test_gputok_bpe_backend.py
+# Compact redistributable image:
+docker build -f docker/Dockerfile -t dnatok:v2.2.0 .
 
-# Figure 3 — cross-platform throughput
-docker run --rm --gpus all -v $HF_HOME:/work/.hf-cache \
-    -v $(pwd)/results:/work/results dnatok:dev \
-    bash benchmarks/run_realistic_benchmark.py --warmup 5 --iters 30
-
-# Figure 4 — case studies
-for case in 01_evo2_clinvar_variants 02_ntv3_chr21_regulatory 03_dnabert2_encode_ctcf; do
-    docker run --rm --gpus all -v $HF_HOME:/work/.hf-cache \
-        -v $(pwd)/results:/work/results dnatok:dev \
-        bash bio_examples/${case}/run.sh
-done
+# Full NGC CUDA 13.0 + Blackwell + Evo 2 benchmark image:
+docker build -f docker/Dockerfile.ngc -t dnatok:v2.2.0-ngc .
 ```
 
-## TODO before submission
+## 4. Air-Gapped HPC Verification & Apptainer Usage
 
-- Decide on registry (GHCR vs Docker Hub).
-- Add multi-arch manifest (x86_64 only for now; ARM64 if any biologist
-  hosts on Grace / Hopper Grace).
-- Confirm we don't ship anything non-Apache (gpu-tokenizer is
-  Apache-2.0 ✓; cuCollections is Apache-2.0 ✓; CCCL is Apache-2.0 ✓).
-- Confirm NGC base image redistribution is permitted (NVIDIA EULA).
+```bash
+# Convert GHCR image directly to an Apptainer .sif on an HPC login/build node:
+apptainer pull dnatok_v2.2.0.sif docker://ghcr.io/eniktab/dnatok:v2.2.0
+
+# Run offline smoke test on an air-gapped GPU compute node (zero internet required):
+apptainer exec --nv dnatok_v2.2.0.sif /work/docker/smoke_test.sh --offline
+
+# Run biological case studies with pre-cached Hugging Face models and genomic data:
+apptainer exec --nv \
+    -B /path/to/shared/hf-cache:/work/.hf-cache \
+    -B /path/to/genomic_data:/data \
+    --env DNATOK_DATA_DIR=/data \
+    dnatok_v2.2.0.sif \
+    python3 /work/bio_examples/03_dnabert2_encode_ctcf/run.py --out-dir /tmp/ctcf_out
+```

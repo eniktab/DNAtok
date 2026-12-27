@@ -268,15 +268,13 @@ def load_dnabert2(
 
     safe_name = "models--" + model_name.replace("/", "--")
     hub_roots = []
-    for env_var in ("DNATOK_EXTRA_HF_CACHE", "HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+    for env_var in ("DNATOK_MODEL_CACHE_DIR", "DNATOK_EXTRA_HF_CACHE", "HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
         v = os.environ.get(env_var)
         if v:
             for part in v.split(":"):
                 if part.strip():
                     p_root = Path(part.strip())
                     hub_roots.extend([p_root, p_root / "hub", p_root / "huggingface" / "hub"])
-    if os.path.isdir("/g/data/te53/en9803/data/scratch/hf-cache/hub"):
-        hub_roots.append(Path("/g/data/te53/en9803/data/scratch/hf-cache/hub"))
 
     snap = None
     for root in hub_roots:
@@ -410,7 +408,7 @@ def load_generic_hf(
 
 
 def load_model_auto(model_name: str, *, optimize_model: bool = False) -> Tuple[Any, Callable, dict]:
-    """Per-family loader adhering strictly to projects/dnatok.md & gadi_runbook §2b.
+    """Per-family pretrained genomic foundation model loader.
     Default ``optimize_model=False`` preserves 0.0 bit-identical forward parity;
     ``optimize_model=True`` unlocks flex_attention ALiBi, SDPA, and bf16 Tensor Cores."""
     name_l = model_name.lower()

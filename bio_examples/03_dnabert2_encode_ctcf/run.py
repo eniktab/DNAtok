@@ -55,7 +55,7 @@ def build_negative_set(
         if any(end > s and start < e for s, e in pos_intervals):
             continue
         win = seq[start:end]
-        if (win.count("N") + win.count("n")) / win_bp > 0.5:
+        if (win.count("N") + win.count("n")) / win_bp > 0.20:
             continue
         neg.append((start, end, win))
     return neg
@@ -243,7 +243,7 @@ def main() -> int:
         if we > len(seq):
             continue
         w = seq[ws:we]
-        if (w.count("N") + w.count("n")) / win_bp > 0.5:
+        if (w.count("N") + w.count("n")) / win_bp > 0.20:
             continue
         pos_windows.append((ws, we, w))
 

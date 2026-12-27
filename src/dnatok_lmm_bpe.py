@@ -8,7 +8,7 @@ Mathematical contract (Proposition 2):
   on prefix-isolated segments (`rem <= K` or separated by normalizer-invariant
   `N`-runs `>= n_guard_min`), whereas rare right-to-left rank-increasing
   overlap chains exceeding horizon `K` (minimal 9-bp witness: `"ACGTAGCAT"` at
-  `L_max=3, K=8, safety=3`) can shift a window boundary. High-level `DNATok`
+  `L_max=2, K=6, safety=2`) can shift a window boundary. High-level `DNATok`
   therefore defaults strictly to 100% bit-exact GPU BPE / HF Rust BPE unless
   `enable_lmm_cache=True` (or `DNATOK_LMM_ENABLE=1`) is explicitly set.
 """

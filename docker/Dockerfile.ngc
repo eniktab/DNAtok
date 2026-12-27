@@ -1,0 +1,64 @@
+# DNAtok — Full NGC CUDA 13.0 / Blackwell + Evo 2 reproduction container.
+#
+# Base: NVIDIA NGC PyTorch 25.11 (PyTorch 2.10, Triton 3.7, CUDA 13.0).
+# Supports NVIDIA Ampere (`sm_80/86`), Ada (`sm_89`), Hopper (`sm_90`), and
+# Grace Blackwell (`sm_100/120/121+PTX`), including `evo2` / `vortex`.
+
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.11-py3
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="DNAtok (NGC CUDA 13)"
+LABEL org.opencontainers.image.version="2.2.0"
+LABEL org.opencontainers.image.description="Full manuscript reproduction environment across Ampere, Hopper, and Grace Blackwell."
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+LABEL org.opencontainers.image.source="https://github.com/eniktab/DNAtok"
+
+WORKDIR /work
+
+COPY docker/requirements.txt        /tmp/requirements.txt
+COPY docker/requirements-evo2.txt   /tmp/requirements-evo2.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && \
+    pip install --no-cache-dir --no-build-isolation -r /tmp/requirements-evo2.txt
+
+ARG TORCH_CUDA_ARCH_LIST="8.0;8.9;9.0;10.0;12.0;12.1+PTX"
+ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
+ENV TRITON_LIBCUDA_PATH="/.singularity.d/libs:/usr/local/cuda/compat/lib.real:/usr/lib/aarch64-linux-gnu:/usr/lib/x86_64-linux-gnu"
+ENV HF_HOME=/work/.hf-cache
+ENV HF_MODULES_CACHE=/tmp/dnatok-hf-modules
+ENV TORCH_EXTENSIONS_DIR=/work/.torch-extensions
+ENV TRANSFORMERS_VERBOSITY=warning
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/work:/work/src
+
+COPY src/dnatok_bpe_kernel/dnatok_bpe.cu      /work/src/dnatok_bpe_kernel/dnatok_bpe.cu
+COPY src/dnatok_bpe_kernel/dnatok_fast_lut.cu /work/src/dnatok_bpe_kernel/dnatok_fast_lut.cu
+RUN mkdir -p /work/.hf-cache ${TORCH_EXTENSIONS_DIR} /work/results && \
+    python3 -c "import torch; from torch.utils.cpp_extension import load; \
+load(name='dnatok_bpe_v2', sources=['/work/src/dnatok_bpe_kernel/dnatok_bpe.cu'], extra_cflags=['-O3','-std=c++17','-fopenmp'], extra_ldflags=['-fopenmp'], extra_cuda_cflags=['-O3','--use_fast_math','-std=c++17','--expt-relaxed-constexpr'], build_directory='/work/.torch-extensions', verbose=False); \
+load(name='dnatok_fast_lut_v3', sources=['/work/src/dnatok_bpe_kernel/dnatok_fast_lut.cu'], extra_cflags=['-O3','-std=c++17','-fopenmp'], extra_ldflags=['-fopenmp'], extra_cuda_cflags=['-O3','--use_fast_math','-std=c++17','--expt-relaxed-constexpr'], build_directory='/work/.torch-extensions', verbose=False); \
+print('[dnatok] AOT multi-arch CUDA 13 extensions pre-compiled OK')"
+
+COPY src/                 /work/src/
+COPY benchmarks/          /work/benchmarks/
+COPY bio_examples/        /work/bio_examples/
+COPY examples/            /work/examples/
+COPY tests/               /work/tests/
+COPY docker/smoke_test.sh /work/docker/smoke_test.sh
+COPY pyproject.toml       /work/pyproject.toml
+COPY setup.py             /work/setup.py
+COPY README.md            /work/README.md
+COPY LICENSE              /work/LICENSE
+COPY CITATION.cff         /work/CITATION.cff
+
+RUN pip install --no-cache-dir --no-build-isolation --no-deps -e /work && \
+    chmod +x /work/docker/smoke_test.sh && \
+    chmod -R a+rX /work && chmod 1777 /work/.hf-cache ${TORCH_EXTENSIONS_DIR} /work/results
+
+RUN dnatok --version && \
+    dnatok doctor && \
+    dnatok list-models > /dev/null && \
+    echo "[dnatok] NGC CLI and offline doctor verified"
+
+WORKDIR /work
+ENTRYPOINT []
+CMD ["dnatok", "--help"]

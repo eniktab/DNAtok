@@ -34,10 +34,7 @@ _DEFAULT_EXTERNALS: list[str] = []
 _GPUTOK_DIR_ENV = os.environ.get("GPUTOK_DIR")
 if _GPUTOK_DIR_ENV:
     _DEFAULT_EXTERNALS.extend(_externals_for(_GPUTOK_DIR_ENV))
-for _cand in (
-    "/g/data/te53/en9803/workspace/sync/ANU/gpu-tokenizer",
-    "/opt/gpu-tokenizer",
-):
+for _cand in ("/opt/gpu-tokenizer",):
     _DEFAULT_EXTERNALS.extend(_externals_for(_cand))
 
 

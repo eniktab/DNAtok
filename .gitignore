@@ -272,7 +272,10 @@ gadi_staging*/
 DNAtok_*
 overleaf_pkg*/
 data/
-bio_examples/_data/
+bio_examples/_data/*
+!bio_examples/_data/__init__.py
+!bio_examples/_data/download.py
+benchmarks/hpc_model_config.local.yaml
 scripts/
 
 # Cluster-specific PBS / shell wrappers (reproducibility ships via Python suite & Docker)

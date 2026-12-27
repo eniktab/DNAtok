@@ -1,127 +1,124 @@
 #!/usr/bin/env python3
-"""DNAtok quickstart — the canonical 10-line example.
+"""DNAtok quickstart — one-line Hugging Face drop-in acceleration & SHA-256 certification.
 
-Wraps any supported genomic foundation model's tokenizer with DNAtok
-and runs a small batch through it. Output is bit-identical to Hugging
-Face's `tokenizer(seqs)["input_ids"]`.
+Run from anywhere after `pip install dnatok` (or from the repository root):
 
-Run from the project root:
-
-    python3 examples/quickstart.py
-    python3 examples/quickstart.py --model arcinstitute/evo2_1b_base
     python3 examples/quickstart.py --model zhihan1996/DNABERT-2-117M
-
-Inside the Docker image:
-
-    docker run --gpus all -v $HOME/.cache/huggingface:/work/.hf-cache \\
-        dnatok:dev python3 examples/quickstart.py
+    python3 examples/quickstart.py --model InstaDeepAI/NTv3_650M_post_131kb
+    python3 examples/quickstart.py --model arcinstitute/evo2_1b_base
 """
 from __future__ import annotations
 
 import argparse
 import random
+import statistics
 import sys
 import time
 from pathlib import Path
 
-# Make `dna_tokenizer` importable when running from source.
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+for _p in (str(ROOT / "src"), str(ROOT)):
+    if Path(_p).is_dir() and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+def _load_upstream_tokenizer(model_id: str):
+    import dnatok_compat
+
+    dnatok_compat.apply_compat_patches(include_importlib=True)
+    if "evo2" in model_id.lower():
+        return dnatok_compat.Evo2ByteTokenizer()
+    try:
+        from dnatok_cli import _load_tokenizer
+
+        return _load_tokenizer(model_id)
+    except Exception:
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--model", default="InstaDeepAI/NTv3_650M_post_131kb",
-                    help="HF model ID. Default: NTv3-650M-131kb.")
-    ap.add_argument("--length", type=int, default=2048,
-                    help="Per-sequence length in bp.")
-    ap.add_argument("--batch", type=int, default=64,
-                    help="Batch size.")
+    ap.add_argument(
+        "--model",
+        default="zhihan1996/DNABERT-2-117M",
+        help="Hugging Face model ID (or arcinstitute/evo2_1b_base for zero-network offline demo).",
+    )
+    ap.add_argument("--length", type=int, default=1024, help="Sequence length in bp.")
+    ap.add_argument("--batch", type=int, default=256, help="Batch size.")
+    ap.add_argument("--repeats", type=int, default=5, help="Timed repeats (median reported).")
     args = ap.parse_args()
 
     import torch
-    from dna_tokenizer import DNATok
+    import dnatok
 
-    # Some models (Evo2, NTv3) ship custom tokenizers without
-    # AutoTokenizer dispatch. The project loader handles both.
-    try:
-        from benchmarks.tokenizer_adapters import load_hf_tokenizer
-        hf_tok = load_hf_tokenizer(args.model)
-    except Exception:
-        from transformers import AutoTokenizer
-        hf_tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    base_tok = _load_upstream_tokenizer(args.model)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Model:  {args.model}")
-    print(f"Device: {device}")
+    # 1. Issue a SHA-256 structural + empirical parity certificate
+    cert = dnatok.certify(base_tok, device=device, n_random=32, window_bp=min(args.length, 512))
 
-    # Minimal embedder shim DNATok expects.
-    class _Embedder:
-        def __init__(self, tok):
-            self.tokenizer = tok
-            vocab = int(getattr(tok, "vocab_size", 0)) or len(tok.get_vocab())
-            self.embed_table = torch.nn.Embedding(vocab + 4, 64).to(device)
+    # 2. One-line Hugging Face drop-in wrapper
+    fast_tok = dnatok.accelerate(_load_upstream_tokenizer(args.model), device=device)
 
-        def embed_tokens(self, ids):
-            return self.embed_table(ids)
-
-    dnatok = DNATok(_Embedder(hf_tok), normalize_case=False, handle_invalid_chars=False)
-    dnatok.discover()  # auto-routes to k-mer / BPE / char-level fast path
-
-    # Generate a deterministic synthetic batch.
     rng = random.Random(42)
-    seqs = ["".join(rng.choices("ACGT", k=args.length)) for _ in range(args.batch)]
+    alphabet = "acgt" if "glm2" in args.model.lower() else "ACGT"
+    seqs = ["".join(rng.choices(alphabet, k=args.length)) for _ in range(args.batch)]
 
-    # Warm up (kernel JIT on first call).
-    _ = dnatok.encode_batch_to_ids(seqs[:4])
-    if device.type == "cuda":
+    # Block 1: DNAtok drop-in timing (warm-up + median of timed repeats)
+    for _ in range(2):
+        _ = fast_tok(seqs, padding=True, return_tensors="pt")
+    if device == "cuda":
         torch.cuda.synchronize()
+    dn_times = []
+    got = None
+    for _ in range(max(1, args.repeats)):
+        t0 = time.perf_counter()
+        got = fast_tok(seqs, padding=True, return_tensors="pt")
+        if device == "cuda":
+            torch.cuda.synchronize()
+        dn_times.append((time.perf_counter() - t0) * 1000.0)
 
-    # Time HF.
-    t0 = time.perf_counter()
-    hf_ids = [hf_tok(s, add_special_tokens=False)["input_ids"] for s in seqs]
-    hf_ms = (time.perf_counter() - t0) * 1000
-
-    # Time DNAtok.
-    if device.type == "cuda":
+    # Block 2: Symmetric device-ready upstream baseline timing
+    for _ in range(2):
+        _r = base_tok(seqs, padding=True, return_tensors="pt")
+        _ = _r["input_ids"].to(device)
+        if "attention_mask" in _r:
+            _ = _r["attention_mask"].to(device)
+    if device == "cuda":
         torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    ids = dnatok.encode_batch_to_ids(seqs)
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    dn_ms = (time.perf_counter() - t0) * 1000
+    hf_times = []
+    ref_ids = None
+    ref_mask = None
+    for _ in range(max(1, args.repeats)):
+        t0 = time.perf_counter()
+        ref = base_tok(seqs, padding=True, return_tensors="pt")
+        ref_ids = ref["input_ids"].to(device)
+        ref_mask = ref["attention_mask"].to(device) if "attention_mask" in ref else None
+        if device == "cuda":
+            torch.cuda.synchronize()
+        hf_times.append((time.perf_counter() - t0) * 1000.0)
 
-    # Bit-identical check.
-    pad_id = int(dnatok.id_pad)
-    side = dnatok.padding_side
-    ids_cpu = ids.cpu().tolist()
-    mismatch = 0
-    for i, row in enumerate(ids_cpu):
-        if side == "left":
-            j = 0
-            while j < len(row) and row[j] == pad_id:
-                j += 1
-            valid = row[j:]
-        else:
-            j = len(row)
-            while j > 0 and row[j - 1] == pad_id:
-                j -= 1
-            valid = row[:j]
-        if valid != list(hf_ids[i]):
-            mismatch += 1
+    hf_ms = statistics.median(hf_times)
+    dn_ms = statistics.median(dn_times)
 
-    speedup = hf_ms / dn_ms if dn_ms > 0 else float("inf")
-    print()
-    print(f"Workload:      {args.batch} sequences × {args.length} bp")
-    print(f"HF tokenize:   {hf_ms:>8.2f} ms")
-    print(f"DNAtok:        {dn_ms:>8.2f} ms")
-    print(f"Speedup:       {speedup:>8.2f}x")
-    if mismatch == 0:
-        print(f"Correctness:   BIT-IDENTICAL ✓")
-        return 0
-    print(f"Correctness:   {mismatch} / {args.batch} mismatched ✗")
-    return 1
+    exact = bool(
+        got is not None
+        and ref_ids is not None
+        and torch.equal(got["input_ids"].cpu(), ref_ids.cpu())
+        and (ref_mask is None or torch.equal(got["attention_mask"].cpu(), ref_mask.cpu()))
+    )
+    mbp = (args.batch * args.length) / 1e6
+
+    print(f"Model:          {args.model}")
+    print(f"Device:         {device} (backend={cert.selected_backend}, proof={cert.proof_tier})")
+    print(f"Workload:       {args.batch} sequences x {args.length:,} bp ({mbp:.3f} Mbp, median of {len(dn_times)} runs)")
+    print(f"Upstream + H2D: {hf_ms:8.2f} ms ({mbp / (hf_ms / 1e3):7.1f} Mbp/s)")
+    print(f"DNAtok drop-in: {dn_ms:8.2f} ms ({mbp / (dn_ms / 1e3):7.1f} Mbp/s)  ->  {hf_ms / max(dn_ms, 1e-6):.2f}x")
+    print(f"Bit-identical:  {'PASS (0 mismatches)' if exact and cert.verified_exact else 'FAIL'}")
+    return 0 if (exact and cert.verified_exact) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

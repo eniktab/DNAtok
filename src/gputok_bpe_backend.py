@@ -36,7 +36,6 @@ _RUST_BACKREF_RE = _re.compile(r"\$(\d+)")
 def _find_gpu_tokenizer_dir() -> Optional[str]:
     candidates = [
         os.environ.get("GPUTOK_DIR"),
-        "/g/data/te53/en9803/workspace/sync/ANU/gpu-tokenizer",
         "/opt/gpu-tokenizer",
     ]
     for c in candidates:
@@ -166,6 +165,8 @@ def _compile_normalizer_step(step: Dict[str, Any]) -> Optional[Callable[[str], s
         return lambda s: s
     if t == "Lowercase":
         return lambda s: s.lower()
+    if t == "Uppercase":
+        return lambda s: s.upper()
     if t == "Sequence":
         sub_fns = []
         for sub in step.get("normalizers", []):
@@ -422,8 +423,6 @@ def _cache_dir() -> Path:
     candidates: List[Path] = []
     if env_p:
         candidates.append(Path(env_p))
-    if os.path.isdir("/g/data/te53/en9803"):
-        candidates.append(Path("/g/data/te53/en9803/data/caches/dnatok_gputok"))
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
         candidates.append(Path(xdg) / "dnatok-gputok")
@@ -636,7 +635,7 @@ class GPUTokBPEBackend:
         return out_ids, valid_mask.to(torch.long)
 
     def set_force_gpu(self, enabled: bool) -> None:
-        """When True, bypasses the micro-batch (<384-byte) host fast path."""
+        """When True, bypasses the micro-batch (B <= 2 and total <= 1,024 bp) host fast path."""
         self._force_gpu = bool(enabled)
 
     def encode_batch(

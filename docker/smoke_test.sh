@@ -1,8 +1,39 @@
 #!/usr/bin/env bash
-# DNAtok container & package smoke test across all three GPU-native backends,
-# 1-line Hugging Face drop-in (`dnatok.accelerate`), SHA-256 parity certificates,
+# DNAtok container & package smoke test across all three backends,
+# one-line Hugging Face drop-in (`dnatok.accelerate`), SHA-256 parity certificates,
 # and mmap FASTA / VCF streaming (`dnatok.io`).
+#
+# Usage:
+#   /work/docker/smoke_test.sh             # Full 10-model Hub/cache + synthetic check
+#   /work/docker/smoke_test.sh --offline   # Air-gapped zero-network check (HPC/CI)
 set -euo pipefail
+
+OFFLINE=0
+if [[ "${1:-}" == "--offline" ]]; then
+    OFFLINE=1
+fi
+
+echo "============================================================"
+echo "DNAtok container & package smoke test (offline=${OFFLINE})"
+echo "============================================================"
+
+echo "[1] CLI version & offline doctor check"
+dnatok --version
+dnatok doctor
+
+echo "[2] dnatok list-models --json (expect 19 configurations)"
+N_REG=$(dnatok list-models --json | python3 -c "import json,sys; rows=json.load(sys.stdin); assert len(rows)==19, len(rows); print(len(rows))")
+echo "    OK (${N_REG} registered open-weight configurations)"
+
+echo "[3] Zero-network synthetic parity across 1-nt, 6-mer, and BPE backends"
+pytest -q tests/test_release_v22_adoption.py tests/test_dnatok_package_and_dropin.py
+
+if [[ "$OFFLINE" -eq 1 ]]; then
+    echo "============================================================"
+    echo "Offline smoke test PASSED"
+    echo "============================================================"
+    exit 0
+fi
 
 MODELS=(
     "zhihan1996/DNABERT-2-117M"
@@ -17,22 +48,8 @@ MODELS=(
     "arcinstitute/evo2_1b_base"
 )
 
-echo "============================================================"
-echo "DNAtok plug-and-play container & package smoke test"
-echo "============================================================"
-
-echo "[1] Python package & CLI verification"
-python3 -c "import dnatok; from dna_tokenizer import DNATok; print('    dnatok version:', dnatok.__version__)"
-dnatok --help > /dev/null
-echo "    OK"
-
-echo "[2] dnatok list-models --json (expect 19 configurations)"
-N_REG=$(dnatok list-models --json | python3 -c "import json,sys; rows=json.load(sys.stdin); assert len(rows)==19, len(rows); print(len(rows))")
-echo "    OK (${N_REG} registered open-weight configurations)"
-
 PASS=0
 FAIL=0
-
 for model in "${MODELS[@]}"; do
     echo "------------------------------------------------------------"
     echo "Model: $model"

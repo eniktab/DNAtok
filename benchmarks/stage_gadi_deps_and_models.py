@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create-only Gadi copyq staging script for:
   1. The 10 newer 2024-2026 Hugging Face checkpoints not yet in
-     `/g/data/te53/en9803/data/scratch/hf-cache/hub/`, pinned to the exact
+     `$DNATOK_HPC_STAGING_ROOT/hf-cache/hub/`, pinned to the exact
      40-character Git commit SHAs evaluated on GB10.
   2. Read-only Python package overlays (`pydeps_peers_x86_64` for 2026 Rust
      tokenizers `gigatoken`/`fastokens`/`tiktoken`/`bionumpy`, and
@@ -10,7 +10,7 @@
      `pytest`, `pyyaml`, `nvidia-ml-py`, `einops`) so V100 CUDA 12.9 runs the
      exact same library versions without touching any shared Gadi virtualenv.
 
-Zero deletions anywhere (strictly create-only under `/g/data/te53/en9803/`).
+Zero deletions anywhere (strictly create-only under `$DNATOK_HPC_STAGING_ROOT`).
 """
 from __future__ import annotations
 
@@ -57,8 +57,9 @@ def main() -> int:
     args = ap.parse_args()
 
     run_root = args.run_root.resolve()
-    if not str(run_root).startswith("/g/data/te53/en9803/"):
-        raise RuntimeError(f"Refusing path outside /g/data/te53/en9803/: {run_root}")
+    allowed_prefix = os.environ.get("DNATOK_HPC_STAGING_ROOT", "")
+    if allowed_prefix and not str(run_root).startswith(allowed_prefix):
+        raise RuntimeError(f"Refusing path outside {allowed_prefix}: {run_root}")
 
     hf_hub_dir = run_root / "hf_extra" / "hub"
     hf_hub_dir.mkdir(parents=True, exist_ok=True)

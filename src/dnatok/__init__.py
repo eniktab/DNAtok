@@ -20,7 +20,7 @@ from dnatok.certify import ParityCertificate, certify
 from dnatok.hf_dropin import ParityViolationError, accelerate
 from dnatok.io import FastaWindowStream, VcfRefAltStream, reverse_complement_ascii
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 
 def from_tokenizer(tokenizer, **kwargs) -> DNATok:

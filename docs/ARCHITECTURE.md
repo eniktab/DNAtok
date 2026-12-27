@@ -1,151 +1,31 @@
-# DNAtok architecture
+# DNAtok Architecture (`v2.2.0`)
 
-How DNAtok routes a Hugging Face tokenizer through GPU fast paths
-while keeping the public API identical to the upstream library.
+DNAtok wraps upstream Hugging Face (`PreTrainedTokenizerFast`, `PreTrainedTokenizer`) and byte-level (`Evo2ByteTokenizer`) genomic tokenizers behind a one-time structural/empirical discovery phase (`discover()`) and three GPU execution backends, with an optional CPU sliding-window BPE cache (`Cached LMM`) and exact upstream fallback.
 
-## The drop-in surface
+## 1. Runtime Discovery & Verification (`discover()`)
 
-```python
-from dna_tokenizer import DNATok
-dn = DNATok(model_or_embedder)
-dn.discover()                       # auto-probe + select a fast path
-ids = dn.encode_batch_to_ids(seqs)  # CPU pinned int64 [B, T_max]
-```
+During initialization (`dnatok.accelerate(tok)` or `DNATok.from_tokenizer(tok)`), `discover()` probes the upstream tokenizer without hardcoding model family names:
+1. **Non-overlapping $k$-mer detection ($k \in \{2,\ldots,6\}$):** Probes single nucleotides, canonical $k$-mers over `\{A,C,G,T,N\}`, partial-$k$ tails ($1 \le r < k$), constant prefix/suffix boundary tokens (such as `<cls>...<eos>` or `<dna>...</dna>`), and frame-shifting `N` probes (`"N" + km1`, `"AAN" + km2`), building a $5^k$ `int64` lookup table plus $\sum_{r=1}^{k-1} 5^r$ partial-tail tables (`15.6 KB` for $k=6$) and verifying 32 sequences spanning partial tails and `N`-shifts against the upstream tokenizer.
+2. **Single-nucleotide / byte LUT detection:** Probes all 128 ASCII code points at sequence-initial and continuation positions (`ascii_start_lut` and `ascii_lut`, 256 `int64` entries each), records any byte whose presence triggers multi-character special tokens (e.g., `<+>` in gLM2), and checks 4-sequence batch parity.
+3. **Subword BPE compilation:** Parses `tokenizer.json`, compiles normalizers (`Strip`, `Lowercase`, `Uppercase`, `Prepend`, literal `Replace`, `N{k,}` run collapse, and multiline `^` insertion) and pre-tokenizers (`Whitespace`, `WhitespaceSplit`, `Split`) into C++17 staging metadata, builds the ranked merge lookup table, and enforces a 16-sequence post-compile parity gate before enabling `CUDA_BPE`.
 
-The output `ids` is bit-identical to:
+## 2. Backend 1: Vectorized Single-Nucleotide & Layer-0 Lookup (`dnatok_fast_lut.cu`)
 
-```python
-torch.nn.utils.rnn.pad_sequence(
-    [torch.tensor(hf_tok(s, add_special_tokens=False)["input_ids"]) for s in seqs],
-    batch_first=True, padding_value=hf_tok.pad_token_id or 0,
-)
-```
+- **C++17 zero-copy staging:** Inspects `PyUnicode_DATA(s)` directly across OpenMP host threads (`PyUnicode_IS_ASCII`), staging bytes into a persistent double-buffered pinned host slab (`cudaHostAllocMapped`) while checking the 256-byte fallback-trigger mask in the same pass.
+- **GPU lookup & optional Layer-0 fusion (`tokenize_and_embed`):** Maps staged `uint8` bytes through the 256-entry `int64` LUT via 16-byte `uint4` loads, or fuses byte lookup with `W_emb` embedding gather directly into `[B, L, D]` (caching `W_emb` in shared memory whenever `V * D * sizeof(dtype) <= 32 KB` with 16-byte row alignment and emitting 128-bit PTX `st.global.cs.v4.u32` streaming stores).
 
-(after accounting for left/right padding orientation).
+## 3. Backend 2: Single-Pass Fixed-Frame & Frame-Shifting $k$-mer Kernel (`dnatok_fast_lut.cu`)
 
-## Discover-then-execute
+- **Fixed-frame $k$-mers (GENERator-v2, Carbon) & pure-`ACGT` batches:** Host C++17 staging tracks whether any `N` or non-`ACGT` byte appears in the batch (`!has_n`) at zero extra pass cost. Pure-`ACGT` batches and fixed-frame tokenizers pack base-5 indices directly in registers and resolve partial-$k$ tails from the $5^r$ tail table in a single pass.
+- **Frame-shifting `[ACGT]{6}|N` $k$-mers (NTv2, SegmentNT):** When a batch contains `N`, a tiled 256-thread `cub::BlockScan` kernel computes exact prefix segment offsets and output positions (in shared memory for $L \le 4{,}096$ bp and device workspace for $L > 4{,}096$ bp) without host-CPU tokenization fallback.
 
-`DNATok.discover()` probes the upstream tokenizer with a fixed pool of
-DNA test sequences and selects the fastest correct path:
+## 4. Backend 3: Dynamic Causal-Horizon Wavefront & Overlapping-Window CUDA BPE (`dnatok_bpe.cu`)
 
-```
-                                   ┌─────────────┐
-                                   │ HF tokenizer│
-                                   └──────┬──────┘
-                                          │
-                ┌─────────────────────────┴─────────────────────────┐
-                │              DNATok.discover()                    │
-                └─────────────────────────┬─────────────────────────┘
-                                          │
-       ┌──────────────┬──────────────┬────┴─────────────┬─────────────┐
-       ▼              ▼              ▼                  ▼             ▼
-  ┌─────────┐    ┌─────────┐    ┌──────────┐      ┌──────────┐   ┌─────────┐
-  │ ASCII   │    │ k-mer   │    │ GPU BPE  │      │ Cached   │   │ HF      │
-  │ LUT     │    │ LUT     │    │ kernel   │      │ LMM      │   │ fallback│
-  └────┬────┘    └────┬────┘    └────┬─────┘      └────┬─────┘   └────┬────┘
-       │              │              │                  │              │
-       │              │              │                  │              │
-     char/byte    k ∈ {2..12}   genomic BPE       non-SP BPE     anything
-     tokenizer    tokenizer     (DNABERT-2,       streaming-cache  unsupported
-     (NTv3,       (NTv2)        GENA-LM,          fallback         by the
-     HyenaDNA,                  METAGENE-1)                        kernel
-     Evo2-byte,
-     Caduceus)
-```
+- **Merge hash table:** Open-addressed power-of-two table of $\max(64, 2^{\lceil \log_2(2R + 16) \rceil})$ slots ($\le 50\%$ load factor), using 8-byte Fibonacci-hashed compact slots when $V \le 65{,}534$ and $R \le 65{,}534$ alongside 16-byte MurmurHash3-mixed wide slots for larger vocabularies and Phase-2 boundary reconciliation.
+- **In-band bit-7 split barriers:** C++17 staging packs pre-tokenization split boundaries directly into bit 7 of the last ASCII byte of each piece, preventing cross-delimiter merges without offset arrays.
+- **Dynamic causal-horizon wavefront merging:** Initializes Wave 0 from a `2.25 KB` `16 x 16` shared-memory nucleotide dimer LUT, tracks global minimum active rank $r_{\min}$ and causal horizon $H_{\mathrm{dyn}}$ (Theorem 1), merges all mutually safe pairs below $H_{\lim} = \min(H_{\mathrm{dyn}}, 2r_{\min} + 64)$ per wave, and collapses arbitrary-length homopolymers in $O(\log L)$ steps via a 3-bit boolean monoid scan.
+- **Multi-tier SM dispatch:** Compact sequences up to $L \le 4{,}160$ bp ($8{,}192$ bp when $L_{\max} > 32$ and $B \ge 2$) run in zero-halo shared-memory blocks; high-batch short reads or wide vocabularies run one warp per sequence; and long contigs ($8{,}192$–$32{,}768+$ bp) partition across all streaming multiprocessors into adaptive 256/512-byte overlapping warp windows ($W=192$–$448, H=32$ or $W=128$–$384, H=64$), rolling back halo-touching tokens and reconciling uncovered boundary gaps on-device. Micro-calls of $B \le 2$ and $\le 1{,}024$ total bp short-circuit on the host unless `DNATOK_FORCE_GPU_BPE=1` is set.
 
-A correctness gate then encodes `ACGTNacgtn` through both the selected
-fast path and the upstream tokenizer; the path is enabled only if
-output is bit-identical.
+## 5. Opt-In CPU Sliding-Window Cache (`Cached LMM`, `dnatok_lmm_bpe.py`)
 
-## BPE: dispatch order matters
-
-For BPE tokenisers `DNATok.encode_batch_to_ids` dispatches in this order
-(verified by `gputok_bpe_backend` being present and built):
-
-1. **GPU BPE kernel** (`gputok_bpe_backend`) — primary. Bit-identical
-   to HF, ~2-4× faster on Hopper-class memory bandwidth, falls back
-   on exception.
-2. **Cached safe-margin lookahead encoder** (`CachedLMMBPE`) — secondary.
-   Useful for streaming workloads with high cache hit rates; the
-   complementary panel (Fig. 3 in the paper).
-3. **Upstream HF tokeniser** — last resort.
-
-A common silent failure mode (which we hit while writing the paper):
-if the GPU kernel doesn't build (e.g. `GPUTOK_DIR` not set, or the
-tokenizer.json lookup misses the HF cache), the dispatch silently
-falls to (2) or (3), and benchmark timings get attributed to the GPU
-kernel when in fact the slow path ran. To prevent this, the Dockerfile
-sanity check now runs `dnatok info` at build time, which prints which
-path `discover()` selected — if `has_gpu_bpe_backend` is False for a
-BPE model, the build aborts.
-
-## Fast paths in detail
-
-### ASCII LUT (single-character tokenisers)
-
-256-entry uint16 table mapping ASCII byte → token id. Built once at
-`discover()` time, copied to the GPU as a constant memory bank.
-Encoding is a single coalesced gather kernel.
-
-- Tokenisers: NTv3, HyenaDNA, Caduceus, Evo2-byte
-- Complexity: O(B × T) global memory reads, no branches
-- Throughput on H200: 300–400 Mbp/s (Pipeline 05 pretokenize)
-
-### k-mer LUT (k-mer tokenisers)
-
-Precomputed table of size 4^k mapping each k-character window to its
-token id. Variable batch lengths are handled by per-length-group
-dispatch with a partial-tail extension that pads the final window with
-the k-mer's pad token id.
-
-- Tokenisers: NTv2 (k=6)
-- Vocabulary check: every k-mer of length k must map to exactly one id
-- Throughput on H200: 50–135 Mbp/s
-
-### GPU BPE kernel (genomic BPE tokenisers)
-
-Replicates Hugging Face's BPE algorithm bit-identically on the GPU.
-Each pre-token is represented as a doubly-linked list of Symbol
-records; adjacent pairs are stored in a bucket-indexed entry pool
-ordered by merge rank. The CUDA kernel uses a bit-array bucket
-summary plus `__ffs` lookup to find the next non-empty rank in
-constant time, CUB BlockMergeSort to order candidate merges within a
-block, and atomic linked-list edits to apply merges.
-
-- Tokenisers: DNABERT-2, GENA-LM, METAGENE-1
-- Built on first use via `torch.utils.cpp_extension.load`
-- Headers from gpu-tokenizer (`$GPUTOK_DIR`)
-- Throughput on H200: 8–16 Mbp/s; on A100: 6–10 Mbp/s (bandwidth-bound)
-
-### Cached safe-margin lookahead encoder
-
-For non-SentencePiece BPE tokenisers, DNAtok additionally builds a
-streaming-cache layer (CachedLMMBPE). It processes input in
-K-character sliding windows where K = 2·max_vocab_token_len + 2 (74
-for DNABERT-2, 130 for GENA-LM). For each window, the upstream HF
-tokeniser is called once, then only the leading tokens whose cumulative
-character end-position is at most K − safety (with safety equal to the
-longest vocabulary token) are emitted. Cache writes are keyed by the
-verbatim K-character string.
-
-The cache is **bit-identical** to HF on diverse held-out data
-(verified across 2,878 chr21 sequences for DNABERT-2 + GENA-LM) but
-its speedup is workload-dependent: speedup grows as cache hit rate
-grows, so it shines for streaming pre-tokenization pipelines that
-re-encode the same regions repeatedly (lg-asm assembly, large-cohort
-variant prioritization).
-
-## V1 stack: staging + H2D overlap
-
-DNAtok's `encode_batch_to_ids_staging` returns a persistent pinned CPU
-tensor (int32 by default) that's reused across calls. Combined with
-`iter_embed_tokens_pipelined`, this:
-
-1. Pinned-memory CPU buffer eliminates per-call alloc + pin.
-2. int32 H2D halves the PCIe payload vs int64.
-3. CUDA-stream ping-pong overlaps H2D with the previous batch's
-   forward.
-4. Device ping-pong buffers eliminate device alloc per batch.
-
-The four optimizations contribute 1.4–2.1× on top of the kernel's
-base speedup (Fig. 5b ablation).
+Disabled by default (`enable_lmm_cache=False`) and placed behind `CUDA_BPE` on GPU devices (unless `prefer_lmm_cache=True`), `CachedLMMBPE` memoizes $K$-bp windows ($K = 2L_{\max} + 2$, safety margin $\sigma = L_{\max}$) for CPU-only repeated-cohort streaming on non-SentencePiece BPE tokenizers.

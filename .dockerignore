@@ -19,7 +19,9 @@ dist
 results
 results_local
 results_hpc
-bio_examples/_data
+bio_examples/_data/*
+!bio_examples/_data/__init__.py
+!bio_examples/_data/download.py
 data
 *.zip
 *.sif

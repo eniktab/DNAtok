@@ -141,11 +141,31 @@ class EmbedderProtocol(Protocol):
     tokenizer: Any
 
 
+_CUDA_JIT_WARNED = False
+
+
+def _warn_cuda_jit_fallback_once(component: str, err: Exception) -> None:
+    global _CUDA_JIT_WARNED
+    if _CUDA_JIT_WARNED or os.environ.get("DNATOK_QUIET_CUDA_WARN", "0") in ("1", "true", "yes"):
+        return
+    if not torch.cuda.is_available():
+        return
+    _CUDA_JIT_WARNED = True
+    import warnings
+    warnings.warn(
+        f"CUDA GPU detected, but DNAtok {component} extension could not be loaded or compiled ({err}); "
+        "falling back to PyTorch/CPU path. Install a matching CUDA toolkit (`nvcc`) or use a prebuilt "
+        "CUDA wheel / `ghcr.io/eniktab/dnatok:latest` container (set DNATOK_QUIET_CUDA_WARN=1 to silence).",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
+
 class DNATok:
     """
-    KevTok IDs-path helper.
+    DNAtok IDs-path helper.
 
-    Encapsulates the "IDs path" for KevTok:
+    Encapsulates the "IDs path" for DNAtok:
       - Discovering ASCII→token ID lookup table (LUT) from an embedder/tokenizer
       - Efficient vectorized encoding of equal-length DNA strings to IDs
       - Optional left-padding to a fixed token length (if model requires it)
@@ -204,6 +224,7 @@ class DNATok:
             allow_incomplete_kmer_lut: bool = False,  # map missing k-mers to fallback ID
             padding_side: Optional[str] = None,  # auto-inherit from tokenizer when None (fallback 'left')
             enable_lmm_cache: Optional[bool] = None,  # strictly opt-in bounded-window LMM cache
+            prefer_lmm_cache: bool = False,  # route CPU Cached LMM ahead of CUDA BPE even on GPU
             # ------------------------------------------------------------
             # New optimizations (each opt-in; default off preserves prior
             # measured numbers and avoids surprising callers).
@@ -246,12 +267,10 @@ class DNATok:
         # tokenisation through this GPU kernel instead of HF native.
         self.bpe_backend: Optional[Any] = None
 
-        # Cached LMM BPE (CPU, bit-identical to HF). Built by discover()
-        # if the tokenizer is a non-SP BPE and the env var
-        # DNATOK_LMM_CACHE_PATH points to a usable cache, OR if
-        # DNATOK_LMM_ENABLE=1 to build lazily. Routed to BEFORE
-        # bpe_backend in encode_batch_to_ids.
+        # Opt-in Cached LMM BPE (CPU sliding-window lookahead-margin memoization).
+        # Placed BEHIND CUDA `bpe_backend` on GPU devices unless `prefer_lmm_cache=True`.
         self.lmm_bpe: Optional[Any] = None
+        self.prefer_lmm_cache: bool = bool(prefer_lmm_cache)
 
         # runtime safety cap
         self.ids_max_tokens_per_call: int = int(ids_max_tokens_per_call)
@@ -1092,17 +1111,21 @@ class DNATok:
                     kmer_offsets[i + idx] = int(off)
                     kmer_lengths[i + idx] = int(len(row_ids))
 
-        # Build exact partial-tail LUTs for remainders r in 1..k-1 (<= 3,905 probes total for k=6)
+        # Build exact partial-tail LUTs for remainders r in 1..k-1 (<= 3,905 probes total for k=6).
+        # Probe with a leading full-kmer anchor (`bases[0] * k`) when `kmer_lut[0] >= 0` so
+        # tail-dropping k-mer tokenizers record 0 tail tokens instead of empty-string pad fallbacks.
         self.kmer_tail_luts = {}
         pre_n = len(self.kmer_prefix_ids)
         suf_n = len(self.kmer_suffix_ids)
+        anchor_id = int(kmer_lut[0]) if int(kmer_lut[0]) >= 0 else -1
+        anchor_str = (bases[0] * k) if anchor_id >= 0 else ""
         for r in range(1, k):
             r_size = 5 ** r
             t_lut = np.full(r_size, -1, dtype=np.int64)
             t_off = np.full(r_size, -1, dtype=np.int32)
             t_len = np.zeros(r_size, dtype=np.int16)
             t_flat: List[int] = []
-            tail_strs = ["".join(p) for p in itertools.product(bases, repeat=r)]
+            tail_strs = [anchor_str + "".join(p) for p in itertools.product(bases, repeat=r)]
             try:
                 t_enc = tok(tail_strs, add_special_tokens=False, padding=False, return_tensors=None)
                 t_rows = t_enc["input_ids"] if (hasattr(t_enc, "keys") and "input_ids" in t_enc) or (isinstance(t_enc, dict) and "input_ids" in t_enc) else t_enc
@@ -1116,6 +1139,8 @@ class DNATok:
                     r_ids = r_ids[pre_n:]
                 if suf_n and len(r_ids) >= suf_n and tuple(r_ids[-suf_n:]) == self.kmer_suffix_ids:
                     r_ids = r_ids[:-suf_n]
+                if anchor_id >= 0 and len(r_ids) >= 1 and int(r_ids[0]) == anchor_id:
+                    r_ids = r_ids[1:]
                 if len(r_ids) == 1:
                     t_lut[idx] = int(r_ids[0])
                 elif len(r_ids) > 1:
@@ -1366,6 +1391,7 @@ class DNATok:
                     self._sanity_compare_kmer_expansion(tok)
                 except Exception as e:
                     self.log.warning("K-mer expansion sanity check failed: %s", e)
+                self._verify_kmer_parity_gate(tok)
                 return
             except Exception as e:
                 self.log.warning(f"Failed to build K-mer LUT: {e}. Falling back to char path.")
@@ -1408,7 +1434,7 @@ class DNATok:
                 break
         self.use_ids_path = True
         self.log.info(
-            "KevTok IDs path enabled (embed_tokens): PAD=%d, N=%d",
+            "DNAtok IDs path enabled (embed_tokens): PAD=%d, N=%d",
             self.id_pad,
             self.id_N,
         )
@@ -1529,6 +1555,7 @@ class DNATok:
                     self.bpe_backend = cand_bpe
                     self.log.info("DNATok BPE backend enabled and verified on 16-sequence parity gate.")
             except Exception as e:
+                _warn_cuda_jit_fallback_once("CUDA BPE", e)
                 self.log.info(
                     "DNATok BPE backend not built (%s); falling back to HF tokenizer.", e
                 )
@@ -1642,6 +1669,59 @@ class DNATok:
 
             raise ValueError(f"Tokenizer vs LUT mismatch on {diff_count} tokens.")
 
+
+    def _refresh_effective_ascii_lut(self) -> None:
+        """Invalidate cached device and host effective ASCII LUT views after policy changes."""
+        self._lut_cuda = None
+        self._lut_start_cuda = None
+        self._lut_u8_cuda = None
+        self._cached_1nt_trig_bytes = None
+        self._cached_kmer_fast_state = None
+        if hasattr(self, "_eff_lut_cache") and isinstance(self._eff_lut_cache, dict):
+            self._eff_lut_cache.clear()
+
+    def _verify_kmer_parity_gate(self, tok: object) -> None:
+        """Verify 32 sequences spanning partial-k tails (4k + r) and N-shifts against upstream."""
+        if self.kmer_k is None or tok is None or not callable(getattr(tok, "__call__", None)):
+            return
+        k = int(self.kmer_k)
+        rng = np.random.default_rng(17)
+        acgt = np.array(list("ACGT"))
+        acgtn = np.array(list("ACGTN"))
+        probes: List[str] = []
+        for idx in range(28):
+            L = k * 4 + (idx % k)
+            alpha = acgt if (idx < 14 or (self.kmer_lut_incomplete and not self.kmer_is_phase_shifting)) else acgtn
+            probes.append("".join(rng.choice(alpha, size=L)))
+        if not self.kmer_lut_incomplete or self.kmer_is_phase_shifting:
+            probes.extend([
+                "N" + ("ACGT" * k)[: k * 3 + 1],
+                "AAN" + ("TGCA" * k)[: k * 3 + 2],
+                ("ACGT" * k)[: k * 2] + "NNN" + ("CGTA" * k)[: k + (k - 1)],
+                "N" * (k * 2 + 1),
+            ])
+        else:
+            for r_tail in range(4):
+                probes.append("".join(rng.choice(acgt, size=(k * 3 + (r_tail % k)))))
+
+        probe_dev = "cuda" if torch.cuda.is_available() else "cpu"
+        old_tl = self.token_len
+        self.token_len = None
+        try:
+            got_ids, got_mask = self.encode_batch_to_device(probes, device=probe_dev)
+            got_ids_l = got_ids.cpu().tolist()
+            got_mask_l = got_mask.cpu().tolist()
+            for s_p, g_row, m_row in zip(probes, got_ids_l, got_mask_l):
+                enc = tok([s_p], add_special_tokens=False, padding=False, truncation=False)
+                ref_row = enc["input_ids"][0] if isinstance(enc, dict) or hasattr(enc, "keys") else enc[0]
+                unpad = [int(t) for t, mv in zip(g_row, m_row) if mv]
+                if unpad != [int(x) for x in ref_row]:
+                    raise ValueError(
+                        f"k-mer parity gate mismatch on len={len(s_p)} ({unpad[:8]} != {list(ref_row)[:8]})"
+                    )
+        finally:
+            self.token_len = old_tl
+
     def _sanity_compare_kmer_expansion(self, tok: object) -> None:
         """
         Validate that per-k-mer expansions reproduce tokenizer outputs.
@@ -1661,8 +1741,10 @@ class DNATok:
         rng = np.random.default_rng(0)
         alphabet = np.array(list("ACGTN"))
         num_samples = 32
-        seq_len = k * 4
-        seqs = ["".join(rng.choice(alphabet, size=seq_len)) for _ in range(num_samples)]
+        seqs = [
+            "".join(rng.choice(alphabet, size=(k * 4 + (idx % k))))
+            for idx in range(num_samples)
+        ]
 
         old_token_len = self.token_len
         self.token_len = None
@@ -1906,21 +1988,25 @@ class DNATok:
                     uniq_lens = set(int(t_len[idx]) if t_lut[idx] < 0 else 1 for idx in t_packed)
                     if len(uniq_lens) == 1:
                         u_len = next(iter(uniq_lens))
-                        tail_mat = np.empty((B, u_len), dtype=np.int64)
-                        ok_all = True
-                        for bi, pidx in enumerate(t_packed):
-                            p_i = int(pidx)
-                            if t_lut[p_i] >= 0:
-                                tail_mat[bi, 0] = t_lut[p_i]
-                            elif t_len[p_i] == u_len and t_off[p_i] >= 0:
-                                tail_mat[bi, :] = t_flat[t_off[p_i]:t_off[p_i] + u_len]
-                            else:
-                                ok_all = False
-                                tail_missing_rows[bi] = True
-                        if ok_all:
-                            ids = np.concatenate([ids, tail_mat], axis=1)
+                        if u_len == 0:
+                            if T_full == 0:
+                                tail_missing_rows[:] = True
                         else:
-                            tail_missing_rows[:] = True
+                            tail_mat = np.empty((B, u_len), dtype=np.int64)
+                            ok_all = True
+                            for bi, pidx in enumerate(t_packed):
+                                p_i = int(pidx)
+                                if t_lut[p_i] >= 0:
+                                    tail_mat[bi, 0] = t_lut[p_i]
+                                elif t_len[p_i] == u_len and t_off[p_i] >= 0:
+                                    tail_mat[bi, :] = t_flat[t_off[p_i]:t_off[p_i] + u_len]
+                                else:
+                                    ok_all = False
+                                    tail_missing_rows[bi] = True
+                            if ok_all:
+                                ids = np.concatenate([ids, tail_mat], axis=1)
+                            else:
+                                tail_missing_rows[:] = True
                     else:
                         tail_missing_rows[:] = True
             else:
@@ -2456,6 +2542,8 @@ class DNATok:
                         seq_ids.append(int(t_lut[p_idx]))
                     elif t_off[p_idx] >= 0 and t_len[p_idx] > 0:
                         seq_ids.extend(t_flat[t_off[p_idx]:t_off[p_idx] + t_len[p_idx]].tolist())
+                    elif t_len[p_idx] == 0 and T_full == 0:
+                        ok = False
                 elif self.kmer_single_char_lut is not None:
                     seq_ids.extend(self.kmer_single_char_lut[arr[T_full:]].tolist())
                 else:
@@ -2579,7 +2667,7 @@ class DNATok:
             # is GPU-resident and right-padded; we D2H, then re-pad
             # according to self.padding_side to preserve this method's
             # contract (legacy callers may have set padding_side="left").
-            if self.bpe_backend is not None and self.lmm_bpe is None:
+            if self.bpe_backend is not None and torch.cuda.is_available() and not (self.prefer_lmm_cache and self.lmm_bpe is not None):
                 try:
                     ids_dev, _mask_dev = self.bpe_backend.encode_batch(
                         seqs, device="cuda", padding_side=self.padding_side
@@ -2670,6 +2758,7 @@ class DNATok:
             from dnatok_bpe_kernel import get_fast_lut_kernel
             return get_fast_lut_kernel()
         except Exception as e:
+            _warn_cuda_jit_fallback_once("fast LUT", e)
             self.log.info("dnatok_fast_lut C++/CUDA extension unavailable (%s); using PyTorch GPU path.", e)
             self._fast_lut_disabled = True
             return None
@@ -2859,7 +2948,7 @@ class DNATok:
         dev = _as_torch_device(device)
 
         # Direct zero-copy C++17 BPE fast path (bypasses Python _normalize_and_clean_seqs loops!)
-        if not self.use_ids_path and self.bpe_backend is not None and dev.type == "cuda" and self.lmm_bpe is None:
+        if not self.use_ids_path and self.bpe_backend is not None and dev.type == "cuda" and not (self.prefer_lmm_cache and self.lmm_bpe is not None):
             bpe_in = [s.upper() for s in seqs] if self.normalize_case else seqs
             return self.bpe_backend.encode_batch(
                 bpe_in, device=dev, padding_side=self.padding_side
@@ -2981,7 +3070,7 @@ class DNATok:
             )
 
         if not self.use_ids_path or fallback_to_tok:
-            if not self.use_ids_path and self.bpe_backend is not None and dev.type == "cuda" and self.lmm_bpe is None:
+            if not self.use_ids_path and self.bpe_backend is not None and dev.type == "cuda" and not (self.prefer_lmm_cache and self.lmm_bpe is not None):
                 return self.bpe_backend.encode_batch(
                     cleaned, device=dev, padding_side=self.padding_side
                 )
@@ -3086,7 +3175,7 @@ class DNATok:
         per_seq_rows: Optional[List[torch.Tensor]] = None
 
         if not self.use_ids_path:
-            if self.bpe_backend is not None and torch.cuda.is_available() and self.lmm_bpe is None:
+            if self.bpe_backend is not None and torch.cuda.is_available() and not (self.prefer_lmm_cache and self.lmm_bpe is not None):
                 ids_dev, mask_dev = self.bpe_backend.encode_batch(
                     cleaned, device="cuda", padding_side="right"
                 )
@@ -3566,7 +3655,7 @@ class DNATok:
                 # (from `lo` onwards) using the baseline helper. Already-emitted
                 # batches are not recomputed.
                 self.log.warning(
-                    "KevTok pipelined path failed (%s); falling back to baseline from index %d.",
+                    "DNAtok pipelined path failed (%s); falling back to baseline from index %d.",
                     str(e),
                     lo,
                 )
@@ -4027,7 +4116,7 @@ class DNATok:
                 ids_dev = self._pad_device(ids_dev, int(ids_dev.shape[1]), dev)
             except Exception as e:
                 self.log.warning(
-                    "KevTok bytes path unavailable (%s); falling back to ids path.", e
+                    "DNAtok bytes path unavailable (%s); falling back to ids path.", e
                 )
             else:
                 # Micro-batch purely on device
@@ -4058,7 +4147,7 @@ class DNATok:
                         yield out
                     except RuntimeError as e:
                         self.log.warning(
-                            "KevTok bytes path failed at batch starting %d (%s); "
+                            "DNAtok bytes path failed at batch starting %d (%s); "
                             "falling back to ids path for remaining sequences.",
                             start,
                             e,
@@ -4083,8 +4172,14 @@ class DNATok:
         # strings → GPU ids → embed without touching the CPU at all.
         # That skips both the HF-tokeniser CPU encode AND the staging
         # H2D copy.
-        if self.bpe_backend is not None and not self.use_ids_path and self.lmm_bpe is None:
-            dev = _as_torch_device(device)
+        dev_cand = _as_torch_device(device)
+        if (
+            self.bpe_backend is not None
+            and not self.use_ids_path
+            and _is_cuda_device(dev_cand)
+            and not (self.prefer_lmm_cache and self.lmm_bpe is not None)
+        ):
+            dev = dev_cand
             kwargs_template = {}
             try:
                 sig = inspect.signature(self.embedder.embed_tokens)
@@ -4781,7 +4876,7 @@ class DNATok:
         """Dual-stream asynchronous GPU tokenization prefetcher (~100% GPU utilization).
 
         Stages and tokenizes upcoming batches ``batch_{t+1}, batch_{t+2}`` on a
-        dedicated low-priority CUDA stream in a lightweight in-process producer
+        dedicated non-blocking background CUDA stream in a lightweight in-process producer
         thread (which releases the GIL inside C++17 staging and CUDA launches,
         with zero multiprocessing spawn latency and zero 4x host RAM duplication)
         while ``compute_stream`` executes ``model(batch_t)``. Uses CUDA events

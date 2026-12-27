@@ -11787,7 +11787,7 @@
       "win_bp": 1024,
       "batch_size": 64,
       "status": "unsupported_hardware",
-      "reason": "rc=1: File \"/g/data/te53/en9803/data/virtualenvs/ngc-pytorch-25.10/lib/python3.12/site-packages/transformers/dynamic_module_utils.py\", line 224, in check_imports | raise ImportError( | ImportError: This modeling file requires the following packages that were not found in your environment: olmo. Run `pip install olmo`"
+      "reason": "rc=1: File \"$HPC_SCRATCH/data/virtualenvs/ngc-pytorch-25.10/lib/python3.12/site-packages/transformers/dynamic_module_utils.py\", line 224, in check_imports | raise ImportError( | ImportError: This modeling file requires the following packages that were not found in your environment: olmo. Run `pip install olmo`"
     },
     {
       "spec": "NTv2_50M",

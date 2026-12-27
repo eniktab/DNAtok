@@ -12,6 +12,7 @@ From: nvcr.io/nvidia/pytorch:25.11-py3
 
 %labels
    org.opencontainers.image.title        DNAtok
+   org.opencontainers.image.version      2.2.0
    org.opencontainers.image.description  Bit-exact GPU-native tokenization for genomic foundation models
    org.opencontainers.image.licenses     Apache-2.0
    org.opencontainers.image.source       https://github.com/eniktab/DNAtok
@@ -66,5 +67,6 @@ print('[dnatok] AOT multi-arch CUDA extensions pre-compiled OK')"
    exec dnatok --help
 
 %test
-   dnatok --help
+   dnatok --version
+   dnatok doctor
    dnatok list-models

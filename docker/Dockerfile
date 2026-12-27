@@ -1,34 +1,32 @@
-# DNAtok — Bit-exact GPU-native tokenization for genomic foundation models.
+# DNAtok — Public redistributable CUDA container (`ghcr.io/eniktab/dnatok`).
 #
-# Base: NVIDIA NGC PyTorch 25.11 (PyTorch 2.10, Triton 3.7, CUDA 13).
-# Supports NVIDIA Ampere (A100/RTX 3090, sm_80/86), Ada (L40S/RTX 4090, sm_89),
-# Hopper (H100/H200, sm_90), and Grace Blackwell (GB10/B200, sm_100/120/121),
-# plus graceful CPU fallback on non-GPU hosts.
-# Both CUDA C++17 extensions (dnatok_bpe.cu and dnatok_fast_lut.cu) compile
-# directly against standard CUDA Toolkit <cub/cub.cuh> headers with zero
-# external cuCollections repository requirement.
+# Base: Official PyTorch CUDA 12.6 devel image (BSD/Apache redistributable, ~5 GB).
+# Ahead-of-time compiles `dnatok_bpe_v2` and `dnatok_fast_lut_v3` across Turing,
+# Ampere, Ada, and Hopper (`sm_75;80;86;89;90+PTX`) for <1 ms zero-JIT startup.
+# For full CUDA 13.0 / Grace Blackwell (`sm_121`) + Evo 2 (`vortex`) benchmark
+# reproduction, see `docker/Dockerfile.ngc` and `docker/dnatok.def`.
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.11-py3
+ARG BASE_IMAGE=pytorch/pytorch:2.6.0-cuda12.6-cudnn9-devel
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="DNAtok"
-LABEL org.opencontainers.image.description="Bit-exact GPU-native tokenization across 16 genomic foundation-model families."
+LABEL org.opencontainers.image.version="2.2.0"
+LABEL org.opencontainers.image.description="Eliminating host-side tokenization bottlenecks across 16 genomic foundation-model families."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/eniktab/DNAtok"
 
 WORKDIR /work
 
-COPY docker/requirements.txt        /tmp/requirements.txt
-COPY docker/requirements-evo2.txt   /tmp/requirements-evo2.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && \
-    pip install --no-cache-dir --no-build-isolation -r /tmp/requirements-evo2.txt
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
-# Pre-compile multi-arch CUDA fatbins from .cu sources first so Docker layer
-# caching preserves the AOT CUDA build across Python/CLI/test edits!
-ARG TORCH_CUDA_ARCH_LIST="8.0;8.9;9.0;10.0;12.0;12.1+PTX"
+COPY docker/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+
+ARG TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0+PTX"
 ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
-ENV TRITON_LIBCUDA_PATH="/.singularity.d/libs:/usr/local/cuda/compat/lib.real:/usr/lib/aarch64-linux-gnu:/usr/lib/x86_64-linux-gnu"
-ENV HF_HOME=/tmp/dnatok-hf-cache
+ENV HF_HOME=/work/.hf-cache
 ENV HF_MODULES_CACHE=/tmp/dnatok-hf-modules
 ENV TORCH_EXTENSIONS_DIR=/work/.torch-extensions
 ENV TRANSFORMERS_VERBOSITY=warning
@@ -53,15 +51,16 @@ COPY pyproject.toml       /work/pyproject.toml
 COPY setup.py             /work/setup.py
 COPY README.md            /work/README.md
 COPY LICENSE              /work/LICENSE
+COPY CITATION.cff         /work/CITATION.cff
 
-RUN pip install --no-cache-dir --no-build-isolation -e /work && \
+RUN pip install --no-cache-dir --no-build-isolation --no-deps /work && \
     chmod +x /work/docker/smoke_test.sh && \
-    chmod -R a+rX /work && chmod 1777 ${TORCH_EXTENSIONS_DIR} /work/results
+    chmod -R a+rX /work && chmod 1777 /work/.hf-cache ${TORCH_EXTENSIONS_DIR} /work/results
 
-RUN python3 -c "import dnatok, dnatok_compat; dnatok_compat.apply_compat_patches(include_importlib=True); from dna_tokenizer import DNATok; print('[dnatok] package import OK, version=', dnatok.__version__)" && \
-    dnatok --help > /dev/null && \
+RUN dnatok --version && \
+    dnatok doctor && \
     dnatok list-models > /dev/null && \
-    echo "[dnatok] CLI entry point verified"
+    echo "[dnatok] CLI and offline doctor verified"
 
 WORKDIR /work
 ENTRYPOINT []

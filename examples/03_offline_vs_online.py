@@ -15,14 +15,14 @@ Two deployment patterns covered in this example:
       # 1) From a login node WITH internet, pre-download the model:
       ssh gadi
       module load python3/...
-      export HF_HOME=/g/data/te53/<account>/data/scratch/hf-cache
+      export HF_HOME=/path/to/shared/hf-cache
       python3 -c "
       from transformers import AutoTokenizer
       AutoTokenizer.from_pretrained('zhihan1996/DNABERT-2-117M', trust_remote_code=True)"
 
       # 2) On the compute node, run with HF_HUB_OFFLINE=1:
       apptainer exec --nv \\
-          --bind /g/data/te53/<account>/data/scratch/hf-cache:/work/.hf-cache \\
+          --bind /path/to/shared/hf-cache:/work/.hf-cache \\
           --env HF_HOME=/work/.hf-cache \\
           --env HF_HUB_OFFLINE=1 \\
           --env TRANSFORMERS_OFFLINE=1 \\

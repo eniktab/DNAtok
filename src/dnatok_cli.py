@@ -1,20 +1,24 @@
 """DNAtok command-line interface.
 
 Single entry-point with sub-commands:
+    dnatok --version
+    dnatok doctor
+    dnatok list-models
     dnatok info        --model zhihan1996/DNABERT-2-117M
     dnatok encode      --model zhihan1996/DNABERT-2-117M --seq ACGTACGT
     dnatok certify     --model zhihan1996/DNABERT-2-117M --out cert.json
     dnatok validate    --model zhihan1996/DNABERT-2-117M --n 1000
     dnatok bench       --model zhihan1996/DNABERT-2-117M --window 1024 --n 1000
     dnatok demo        --model zhihan1996/DNABERT-2-117M
-    dnatok list-models
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import platform
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -24,85 +28,91 @@ _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parent
 for _p in (_HERE, _ROOT, _ROOT / "bio_examples", _ROOT / "benchmarks"):
     sp = str(_p)
-    if sp not in sys.path:
+    if sp.strip() and os.path.isdir(sp) and sp not in sys.path:
         sys.path.insert(0, sp)
+
+try:
+    from importlib.metadata import version as _pkg_version
+    __version__ = _pkg_version("dnatok")
+except Exception:
+    __version__ = "2.2.0"
 
 # All 19 validated open-weight configurations across 16 genomic model families (2023-2026)
 MODEL_REGISTRY = {
     "DNABERT-2 (117M)": (
-        "zhihan1996/DNABERT-2-117M", "CUDA_BPE", "GB10/H200/A100",
+        "zhihan1996/DNABERT-2-117M", "CUDA_BPE", "H200/A100/GB10",
         "BPE (4,096 vocab, 4,087 merges)",
     ),
     "DNABERT-S (117M)": (
-        "zhihan1996/DNABERT-S", "CUDA_BPE", "GB10",
+        "zhihan1996/DNABERT-S", "CUDA_BPE", "H200/A100/GB10",
         "Species-aware metagenomic BPE (4,096 vocab)",
     ),
     "GROVER (86M)": (
-        "PoetschLab/GROVER", "CUDA_BPE", "GB10",
+        "PoetschLab/GROVER", "CUDA_BPE", "H200/A100/GB10",
         "Frequency-balanced human DNA BPE (610 vocab, 604 merges)",
     ),
     "GENA-LM-T2T (111M)": (
-        "AIRI-Institute/gena-lm-bert-base-t2t", "CUDA_BPE", "GB10/H200/A100",
+        "AIRI-Institute/gena-lm-bert-base-t2t", "CUDA_BPE", "H200/A100/GB10",
         "Long-context BPE (32,000 vocab, N{10,}->- normalizer)",
     ),
     "GenomeOcean (100M)": (
-        "DOEJGI/GenomeOcean-100M", "CUDA_BPE", "GB10",
+        "DOEJGI/GenomeOcean-100M", "CUDA_BPE", "H200/A100/GB10",
         "Metagenomic causal Mistral BPE (4,096 vocab)",
     ),
     "Mistral-DNA (138M)": (
-        "RaphaelMourad/Mistral-DNA-v1-138M-hg38", "CUDA_BPE", "GB10",
+        "RaphaelMourad/Mistral-DNA-v1-138M-hg38", "CUDA_BPE", "H200/A100/GB10",
         "Human GRCh38 causal BPE (4,096 vocab)",
     ),
     "Omni-DNA (116M)": (
-        "zehui127/Omni-DNA-116M", "CUDA_BPE", "GB10",
+        "zehui127/Omni-DNA-116M", "CUDA_BPE", "H200/A100/GB10",
         "Cross-modal multi-task OLMo DNA BPE (4,096 vocab)",
     ),
     "METAGENE-1 (7B)": (
-        "metagene-ai/METAGENE-1", "CUDA_BPE", "GB10/H200/A100",
+        "metagene-ai/METAGENE-1", "CUDA_BPE", "H200/A100/GB10",
         "SentencePiece Metaspace BPE (1,024 vocab)",
     ),
     "NTv2 (50M)": (
-        "InstaDeepAI/nucleotide-transformer-v2-50m-multi-species", "KMER_LUT", "GB10/H200/A100",
+        "InstaDeepAI/nucleotide-transformer-v2-50m-multi-species", "KMER_LUT", "H200/A100/GB10",
         "Frame-shifting non-overlapping 6-mer (4,107 vocab)",
     ),
     "NTv2 (500M)": (
-        "InstaDeepAI/nucleotide-transformer-v2-500m-multi-species", "KMER_LUT", "GB10",
+        "InstaDeepAI/nucleotide-transformer-v2-500m-multi-species", "KMER_LUT", "H200/A100/GB10",
         "Frame-shifting non-overlapping 6-mer (4,107 vocab)",
     ),
     "SegmentNT (559M)": (
-        "InstaDeepAI/segment_nt", "KMER_LUT", "GB10",
+        "InstaDeepAI/segment_nt", "KMER_LUT", "H200/A100/GB10",
         "Single-nucleotide annotation U-Net with frame-shifting 6-mer tokenizer",
     ),
     "GENERator-v2 (1.2B)": (
-        "GenerTeam/GENERator-v2-eukaryote-1.2b-base", "KMER_LUT", "GB10",
+        "GenerTeam/GENERator-v2-eukaryote-1.2b-base", "KMER_LUT", "H200/A100/GB10",
         "Fixed-frame codon-aligned 6-mer (4,128 vocab)",
     ),
     "Carbon (500M)": (
-        "HuggingFaceBio/Carbon-500M", "KMER_LUT", "GB10",
+        "HuggingFaceBio/Carbon-500M", "KMER_LUT", "H200/A100/GB10",
         "Fixed-frame 6-mer with <dna>...</dna> boundary tokens (155,776 vocab)",
     ),
     "NTv3 (8M/100M/650M)": (
-        "InstaDeepAI/NTv3_650M_post_131kb", "ASCII_LUT", "GB10/H200/A100",
+        "InstaDeepAI/NTv3_650M_post_131kb", "ASCII_LUT", "H200/A100/GB10",
         "Single-nucleotide GPU byte LUT (11 vocab, up to 131 kbp)",
     ),
     "HyenaDNA (1k-1M)": (
-        "LongSafari/hyenadna-large-1m-seqlen-hf", "ASCII_LUT", "GB10/H200/A100",
+        "LongSafari/hyenadna-large-1m-seqlen-hf", "ASCII_LUT", "H200/A100/GB10",
         "Single-nucleotide left-padded GPU byte LUT (12 vocab, up to 1 Mbp)",
     ),
     "Caduceus-PS (131k)": (
-        "kuleshov-group/caduceus-ps_seqlen-131k_d_model-256_n_layer-16", "ASCII_LUT", "GB10",
+        "kuleshov-group/caduceus-ps_seqlen-131k_d_model-256_n_layer-16", "ASCII_LUT", "H200/A100/GB10",
         "RC-equivariant bidirectional Mamba single-nucleotide GPU LUT (12 vocab)",
     ),
     "PlantCaduceus (L20)": (
-        "kuleshov-group/PlantCaduceus_l20", "ASCII_LUT", "GB10",
+        "kuleshov-group/PlantCaduceus_l20", "ASCII_LUT", "H200/A100/GB10",
         "Cross-species plant single-nucleotide GPU LUT (7 vocab)",
     ),
     "gLM2 (650M)": (
-        "tattabio/gLM2_650M", "ASCII_LUT", "GB10",
+        "tattabio/gLM2_650M", "ASCII_LUT", "H200/A100/GB10",
         "Mixed-modality genomic/proteomic GPU byte LUT (37 vocab)",
     ),
     "Evo 2 (1B/7B)": (
-        "arcinstitute/evo2_1b_base", "ASCII_LUT", "GB10/H200",
+        "arcinstitute/evo2_1b_base", "ASCII_LUT", "H200/A100/GB10",
         "StripedHyena-2 512-symbol byte-level GPU LUT",
     ),
 }
@@ -117,7 +127,7 @@ def _load_tokenizer(model_id: str):
     try:
         from benchmarks.model_registry import MODEL_SPECS, resolve_model_path
         for sp in MODEL_SPECS:
-            if sp.repo_id == model_id or sp.name == model_id:
+            if getattr(sp, "hf_repo", None) == model_id or sp.name == model_id:
                 rp = resolve_model_path(sp)
                 if rp is not None:
                     resolved_target = str(rp)
@@ -135,7 +145,9 @@ def _load_tokenizer(model_id: str):
         return Evo2ByteTokenizer()
     extra_kw = {"auto_dna_tags": True} if "carbon" in model_id.lower() else {}
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(resolved_target, trust_remote_code=True, local_files_only=local_only, **extra_kw)
+    return AutoTokenizer.from_pretrained(
+        resolved_target, trust_remote_code=True, local_files_only=local_only, **extra_kw
+    )
 
 
 def _build_dnatok(model_id: str):
@@ -185,6 +197,84 @@ def _emit(payload, as_json: bool) -> None:
             print(f"  {k:<{width}}  {v}")
     else:
         print(payload)
+
+
+def cmd_doctor(args) -> int:
+    """Zero-network diagnostic checking Python, PyTorch, CUDA kernels, and synthetic parity."""
+    import torch
+
+    tf_ver = tok_ver = "not-installed"
+    try:
+        import transformers
+        tf_ver = transformers.__version__
+    except Exception:
+        pass
+    try:
+        import tokenizers
+        tok_ver = tokenizers.__version__
+    except Exception:
+        pass
+
+    cuda_avail = bool(torch.cuda.is_available())
+    gpu_name = None
+    sm_cap = None
+    if cuda_avail:
+        gpu_name = torch.cuda.get_device_name(0)
+        cap = torch.cuda.get_device_capability(0)
+        sm_cap = f"sm_{cap[0]}{cap[1]}"
+
+    nvcc_path = shutil.which("nvcc")
+    ninja_path = shutil.which("ninja")
+
+    bpe_ext_status = "cpu-only (no CUDA GPU)"
+    lut_ext_status = "cpu-only (no CUDA GPU)"
+    if cuda_avail:
+        try:
+            from dnatok_bpe_kernel import _load_extension, _try_load_precompiled_so
+            aot_bpe = _try_load_precompiled_so("dnatok_bpe_v2") is not None
+            _load_extension("v2")
+            bpe_ext_status = "ready (AOT precompiled)" if aot_bpe else "ready (JIT compiled)"
+        except Exception as e:
+            bpe_ext_status = f"unavailable ({e})"
+        try:
+            from dnatok_bpe_kernel import _try_load_precompiled_so, get_fast_lut_kernel
+            aot_lut = _try_load_precompiled_so("dnatok_fast_lut_v3") is not None
+            get_fast_lut_kernel()
+            lut_ext_status = "ready (AOT precompiled)" if aot_lut else "ready (JIT compiled)"
+        except Exception as e:
+            lut_ext_status = f"unavailable ({e})"
+
+    # Offline synthetic parity check via Evo2ByteTokenizer
+    from dnatok_compat import Evo2ByteTokenizer
+    import dnatok
+    evo_tok = Evo2ByteTokenizer()
+    acc_tok = dnatok.accelerate(evo_tok, device=("cuda" if cuda_avail else "cpu"))
+    probes = ["ACGTACGTNNTGCA", "GATTACA" * 9]
+    got = acc_tok(probes, padding=True, return_tensors="pt")
+    ref = evo_tok(probes, padding=True, return_tensors="pt")
+    parity_ok = bool(
+        torch.equal(got["input_ids"].cpu(), ref["input_ids"].cpu())
+        and torch.equal(got["attention_mask"].cpu(), ref["attention_mask"].cpu())
+    )
+
+    report = {
+        "dnatok_version": __version__,
+        "python": platform.python_version(),
+        "platform": f"{platform.system()} {platform.machine()}",
+        "torch": torch.__version__,
+        "transformers": tf_ver,
+        "tokenizers": tok_ver,
+        "cuda_available": cuda_avail,
+        "gpu_device": gpu_name or "none",
+        "compute_capability": sm_cap or "n/a",
+        "nvcc_found": bool(nvcc_path),
+        "ninja_found": bool(ninja_path),
+        "cuda_bpe_kernel": bpe_ext_status,
+        "cuda_fast_lut_kernel": lut_ext_status,
+        "offline_byte_lut_parity": "PASS" if parity_ok else "FAIL",
+    }
+    _emit(report, args.json)
+    return 0 if parity_ok else 1
 
 
 def cmd_info(args) -> int:
@@ -286,6 +376,7 @@ def cmd_validate(args) -> int:
 def cmd_bench(args) -> int:
     import torch
     device = args.device or _default_device()
+    is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
     os.environ["RAYON_NUM_THREADS"] = str(args.hf_threads)
     os.environ["TOKENIZERS_PARALLELISM"] = "true" if args.hf_threads > 1 else "false"
     hf, dn = _build_dnatok(args.model)
@@ -294,26 +385,41 @@ def cmd_bench(args) -> int:
     seqs = ["".join(rng.choices(alphabet, k=args.window)) for _ in range(args.n)]
     bp_total = sum(len(s) for s in seqs)
 
-    _ = hf(seqs[: min(args.chunk, args.n)], add_special_tokens=False, padding="longest", return_tensors="pt")
+    w_enc = hf(seqs[: min(args.chunk, args.n)], add_special_tokens=False, padding="longest", return_tensors="pt")
+    if is_cuda:
+        _ = w_enc["input_ids"].to(device)
     _ = dn.encode_batch_to_device(seqs[: min(args.chunk, args.n)], device=device)
-    if device == "cuda":
+    if is_cuda:
         torch.cuda.synchronize()
 
+    # Symmetric device-ready HF timing (CPU encode + H2D transfer when device is CUDA)
     shards_hf = []
+    t_hf_host = 0.0
+    if is_cuda:
+        torch.cuda.synchronize()
     t0 = time.perf_counter()
     for i in range(0, args.n, args.chunk):
-        shards_hf.append(
-            hf(seqs[i : i + args.chunk], add_special_tokens=False, padding="longest", return_tensors="pt")["input_ids"]
-        )
+        th0 = time.perf_counter()
+        enc = hf(seqs[i : i + args.chunk], add_special_tokens=False, padding="longest", return_tensors="pt")
+        t_hf_host += time.perf_counter() - th0
+        ids_t = enc["input_ids"]
+        msk_t = enc.get("attention_mask")
+        if is_cuda:
+            ids_t = ids_t.to(device, non_blocking=True)
+            if msk_t is not None:
+                msk_t = msk_t.to(device, non_blocking=True)
+        shards_hf.append((ids_t, msk_t))
+    if is_cuda:
+        torch.cuda.synchronize()
     t_hf = time.perf_counter() - t0
 
     shards_dn = []
-    if device == "cuda":
+    if is_cuda:
         torch.cuda.synchronize()
     t0 = time.perf_counter()
     for i in range(0, args.n, args.chunk):
         shards_dn.append(dn.encode_batch_to_device(seqs[i : i + args.chunk], device=device))
-    if device == "cuda":
+    if is_cuda:
         torch.cuda.synchronize()
     t_dn = time.perf_counter() - t0
 
@@ -325,10 +431,11 @@ def cmd_bench(args) -> int:
         "total_bp": bp_total,
         "hf_threads": args.hf_threads,
         "hf_time_s": round(t_hf, 4),
-        "hf_mbp_per_s": round(bp_total / t_hf / 1e6, 2),
+        "hf_mbp_per_s": round(bp_total / max(t_hf, 1e-9) / 1e6, 2),
+        "hf_host_only_mbp_per_s": round(bp_total / max(t_hf_host, 1e-9) / 1e6, 2),
         "dnatok_time_s": round(t_dn, 4),
-        "dnatok_mbp_per_s": round(bp_total / t_dn / 1e6, 2),
-        "speedup_dnatok_vs_hf": round(t_hf / t_dn, 2),
+        "dnatok_mbp_per_s": round(bp_total / max(t_dn, 1e-9) / 1e6, 2),
+        "speedup_dnatok_vs_hf": round(t_hf / max(t_dn, 1e-9), 2),
         "selected_path": _detect_path(dn),
         "device": device,
     }
@@ -388,8 +495,9 @@ def cmd_list_models(args) -> int:
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(
         prog="dnatok",
-        description="DNAtok: Bit-exact GPU-native tokenization across 16 genomic foundation-model families.",
+        description="DNAtok: Eliminating host-side tokenization bottlenecks across 16 genomic foundation-model families.",
     )
+    ap.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def _add_common(p, with_model: bool = True) -> None:
@@ -397,6 +505,10 @@ def main(argv: Optional[list] = None) -> int:
             p.add_argument("--model", required=True, help="Hugging Face model ID (e.g. zhihan1996/DNABERT-2-117M)")
         p.add_argument("--device", default=None, help="cuda | cpu (default: auto)")
         p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p = sub.add_parser("doctor", help="Run zero-network GPU, CUDA extension, and parity health check")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("info", help="Inspect discovered fast path and tokenizer metadata")
     _add_common(p)
@@ -421,7 +533,7 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--seed", type=int, default=42)
     p.set_defaults(func=cmd_validate)
 
-    p = sub.add_parser("bench", help="Symmetric tokenization throughput benchmark")
+    p = sub.add_parser("bench", help="Symmetric device-ready tokenization throughput benchmark")
     _add_common(p)
     p.add_argument("--n", type=int, default=1024)
     p.add_argument("--window", type=int, default=1024)

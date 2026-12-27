@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+title: "DNAtok: Eliminating host-side tokenization bottlenecks in genomic foundation models"
+message: "If you use DNAtok in your research, please cite the software and accompanying manuscript below."
+type: software
+version: 2.2.0
+date-released: "2026-12-28"
+license: Apache-2.0
+repository-code: "https://github.com/eniktab/DNAtok"
+url: "https://github.com/eniktab/DNAtok"
+keywords:
+  - genomics
+  - foundation-models
+  - tokenization
+  - cuda
+  - byte-pair-encoding
+  - bioinformatics
+authors:
+  - family-names: Niktab
+    given-names: Eli
+    email: eli.niktab@anu.edu.au
+    affiliation: "John Curtin School of Medical Research, Australian National University"
+  - family-names: Patel
+    given-names: Hardip
+    email: hardip.patel@anu.edu.au
+    affiliation: "John Curtin School of Medical Research, Australian National University"
+preferred-citation:
+  type: article
+  title: "DNAtok: eliminating host-side tokenization bottlenecks in genomic foundation models"
+  authors:
+    - family-names: Niktab
+      given-names: Eli
+    - family-names: Patel
+      given-names: Hardip
+  year: 2026
+  journal: "arXiv preprint (submitted to Genome Biology)"
+  doi: "10.48550/arXiv.2601.05531"
+  url: "https://arxiv.org/abs/2601.05531"

@@ -2,7 +2,7 @@
 """Unified Genome Biology Software Article Benchmark & Exactness Suite (DNAtok v2).
 
 Produces a single authoritative, provenance-stamped JSON + CSV dataset on
-NVIDIA Grace Blackwell GB10 (`eli-dgx`), eliminating all hand-typed manuscript
+NVIDIA Grace Blackwell GB10, Hopper H200, and Ampere A100, eliminating all hand-typed manuscript
 number drift and addressing every experimental audit item:
 
   1. Exhaustive Exactness & Logit-Parity Gate (`>= 1,050` sequences/model across
@@ -185,7 +185,7 @@ class NVMLPowerSampler:
             self._thr = None
         joules = None
         if len(self.watts) >= 2 and len(self.timestamps) == len(self.watts):
-            joules = float(np.trapezoid(self.watts, self.timestamps))
+            joules = float(getattr(np, "trapezoid", getattr(np, "trapz", None))(self.watts, self.timestamps))
         return {
             "mean_watts": float(statistics.mean(self.watts)) if self.watts else None,
             "max_watts": float(max(self.watts)) if self.watts else None,
@@ -230,7 +230,7 @@ def _resolve_bio_data_file(filename: str, fallback_fn: Optional[Callable[[], Pat
         cands.append(Path(env_dir) / (filename + ".gz"))
     for base in (
         ROOT / "bio_examples" / "_data",
-        Path("/g/data/te53/en9803/workspace/sync/ANU/DNAtok/bio_examples/_data"),
+        Path(os.environ.get("DNATOK_DATA_DIR", str(ROOT / "bio_examples" / "_data"))),
     ):
         cands.append(base / filename)
         cands.append(base / (filename + ".gz"))
@@ -247,7 +247,7 @@ def _load_fasta_str(chrom: str) -> str:
         env_dir = os.environ.get("DNATOK_BIO_DATA_DIR")
         roots = ([Path(env_dir)] if env_dir else []) + [
             ROOT / "bio_examples" / "_data",
-            Path("/g/data/te53/en9803/workspace/sync/ANU/DNAtok/bio_examples/_data"),
+            Path(os.environ.get("DNATOK_DATA_DIR", str(ROOT / "bio_examples" / "_data"))),
         ]
         for r in roots:
             p = r / fn

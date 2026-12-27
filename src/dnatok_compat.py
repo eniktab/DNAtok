@@ -92,7 +92,17 @@ def _ensure_writable_hf_modules_cache() -> None:
 _ensure_writable_hf_modules_cache()
 apply_importlib_patch(force=False)
 
-from transformers import PretrainedConfig, PreTrainedTokenizer, PreTrainedTokenizerFast
+try:
+    from transformers import PretrainedConfig, PreTrainedTokenizer, PreTrainedTokenizerFast
+except ImportError:  # pragma: no cover - optional when running without transformers
+    class PretrainedConfig:  # type: ignore[no-redef]
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+    class PreTrainedTokenizer:  # type: ignore[no-redef]
+        pass
+    class PreTrainedTokenizerFast:  # type: ignore[no-redef]
+        pass
 def apply_transformers_backports() -> None:
     try:
         import transformers.modeling_utils as _tf_mu
@@ -424,13 +434,11 @@ def register_transformers_classes() -> None:
                 return pretrained_model_name_or_path
             cache_dir_key = "models--" + pretrained_model_name_or_path.replace("/", "--")
             roots = []
-            for env_k in ("DNATOK_EXTRA_HF_CACHE", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"):
+            for env_k in ("DNATOK_MODEL_CACHE_DIR", "DNATOK_EXTRA_HF_CACHE", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"):
                 raw = os.environ.get(env_k, "")
                 for part in raw.split(":"):
                     if part.strip():
                         roots.append(part.strip())
-            if os.path.isdir("/g/data/te53/en9803/data/scratch/hf-cache"):
-                roots.append("/g/data/te53/en9803/data/scratch/hf-cache")
             for root in roots:
                 for snaps in (
                     os.path.join(root, "hub", cache_dir_key, "snapshots"),
