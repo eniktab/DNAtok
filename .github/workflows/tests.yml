@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         python-version: ["3.10", "3.11", "3.12"]
 
     steps:
@@ -30,11 +30,7 @@ jobs:
       - name: Install CPU PyTorch & build tools
         run: |
           python -m pip install --upgrade pip build twine pytest
-          if [[ "${{ runner.os }}" == "Linux" ]]; then
-            pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.0"
-          else
-            pip install "torch>=2.5.0"
-          fi
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.0"
 
       - name: Build sdist & wheel and validate metadata
         run: |
@@ -56,7 +52,7 @@ jobs:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
         run: |
-          pytest -q tests/test_release_v22_adoption.py tests/test_dnatok_package_and_dropin.py tests/test_benchmark_correctness.py tests/test_bytes_path_fallback.py tests/test_kmer_bytes_fallback.py
+          pytest -q tests/test_release_v22_adoption.py tests/test_dnatok_package_and_dropin.py tests/test_benchmark_correctness.py tests/test_bytes_path_fallback.py tests/test_kmer_bytes_fallback.py tests/test_dnatok_lmm_bpe.py
           python examples/quickstart.py --model arcinstitute/evo2_1b_base --batch 16 --length 512
           for script in bio_examples/0*/run.py; do
             python "$script" --help > /dev/null
