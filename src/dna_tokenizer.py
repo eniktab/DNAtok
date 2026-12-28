@@ -87,21 +87,39 @@ def _get_triton_fused_gather_kernel():
 # with named ranges so `nsys profile` produces a readable timeline that
 # reviewers (or downstream optimisation work) can use without hunting through
 # PyTorch's autograd ranges.
+class _NoOpRange:
+    __slots__ = ()
+    def __enter__(self): return None
+    def __exit__(self, *exc): return False
+
+_NOOP_NVTX = _NoOpRange()
+
 try:
     from torch.cuda import nvtx as _nvtx
-    def _nvtx_range(name):  # noqa: D401
-        class _RangeCM:
-            __slots__ = ("name",)
-            def __init__(self, n): self.name = n
-            def __enter__(self): _nvtx.range_push(self.name)
-            def __exit__(self, *exc): _nvtx.range_pop()
+    # Probe range_push/range_pop once: CPU-only and macOS PyTorch wheels import
+    # `torch.cuda.nvtx` successfully but raise RuntimeError inside range_push().
+    _nvtx.range_push("dnatok_init_probe")
+    _nvtx.range_pop()
+
+    class _RangeCM:
+        __slots__ = ("name",)
+        def __init__(self, n: str): self.name = n
+        def __enter__(self):
+            try:
+                _nvtx.range_push(self.name)
+            except RuntimeError:
+                pass
+        def __exit__(self, *exc):
+            try:
+                _nvtx.range_pop()
+            except RuntimeError:
+                pass
+
+    def _nvtx_range(name: str):  # noqa: D401
         return _RangeCM(name)
 except Exception:  # pragma: no cover
-    class _NoOpRange:
-        def __enter__(self): pass
-        def __exit__(self, *exc): pass
-    def _nvtx_range(name):  # noqa: D401
-        return _NoOpRange()
+    def _nvtx_range(name: str):  # noqa: D401
+        return _NOOP_NVTX
 
 
 def _as_torch_device(device: object) -> torch.device:

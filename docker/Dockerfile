@@ -53,7 +53,8 @@ COPY README.md            /work/README.md
 COPY LICENSE              /work/LICENSE
 COPY CITATION.cff         /work/CITATION.cff
 
-RUN pip install --no-cache-dir --no-build-isolation --no-deps /work && \
+RUN pip install --no-cache-dir "pytest>=8.0" && \
+    pip install --no-cache-dir --no-build-isolation --no-deps /work && \
     chmod +x /work/docker/smoke_test.sh && \
     chmod -R a+rX /work && chmod 1777 /work/.hf-cache ${TORCH_EXTENSIONS_DIR} /work/results
 
